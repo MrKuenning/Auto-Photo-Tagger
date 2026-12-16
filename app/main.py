@@ -7,6 +7,7 @@ batch inference, persistent ExifTool metadata writing, and 5-column tag library 
 import sys
 import os
 import json
+import shutil
 from pathlib import Path
 
 # Ensure stdout/stderr are valid streams in windowless mode (pythonw.exe / PyInstaller --windowed)
@@ -25,25 +26,27 @@ from PIL import Image, ImageOps
 
 from PyQt6.QtCore import (
     Qt, QThread, pyqtSignal, QRunnable, QThreadPool, QSize,
-    QPoint, QRect, QObject, QItemSelectionModel
+    QPoint, QRect, QObject, QItemSelectionModel, QEvent, QStringListModel
 )
 from PyQt6.QtGui import (
-    QPixmap, QImage, QImageReader, QIcon, QFont, QColor, QPainter, QBrush, QPen,
-    QAction, QCursor
+    QPixmap, QImage, QImageReader, QIcon, QFont, QFontMetrics, QColor, QPainter, QBrush, QPen,
+    QAction, QCursor, QTransform
 )
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QListWidget, QListWidgetItem, QLabel, QPushButton,
-    QSlider, QComboBox, QLineEdit, QTextEdit, QProgressBar, QFrame,
+    QSlider, QComboBox, QLineEdit, QTextEdit, QTextBrowser, QProgressBar, QFrame,
     QFileDialog, QMessageBox, QMenu, QTabWidget, QScrollArea,
     QGridLayout, QSizePolicy, QDialog, QStackedWidget, QAbstractItemView,
-    QLayout, QCheckBox, QInputDialog
+    QLayout, QCheckBox, QInputDialog, QCompleter, QStyledItemDelegate,
+    QStyleOptionViewItem, QStyle
 )
 
 from tagger_engine import (
     TaggerEngine, AVAILABLE_MODELS, DEFAULT_MODEL, SUPPORTED_EXTENSIONS,
     is_model_installed, find_images_in_folder, format_tag, normalize_tag
 )
+from clip_engine import ClipAttributeEngine, load_custom_attributes, save_custom_attributes
 from tag_library import TagLibrary
 from metadata_handler import MetadataHandler
 from exiftool_installer import (
@@ -51,7 +54,7 @@ from exiftool_installer import (
 )
 
 # ── Version Info ──────────────────────────────────────────────────────────
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.4"
 APP_BUILD_STRING = f"v{APP_VERSION}"
 
 # ── Color Palette & Stylesheet ───────────────────────────────────────────────
@@ -219,7 +222,7 @@ QListWidget::item:hover {{
     border-color: #30363d;
 }}
 QListWidget::item:selected {{
-    background-color: #1f6feb22;
+    background-color: rgba(31, 111, 235, 0.13);
     border-color: #58a6ff;
 }}
 
@@ -318,15 +321,22 @@ QCheckBox::indicator:checked {{
 def _resolve_config_file() -> Path:
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
-        if (exe_dir / "config" / "config.json").exists():
-            return exe_dir / "config" / "config.json"
-        if (exe_dir / "config.json").exists():
-            return exe_dir / "config.json"
-        if hasattr(sys, "_MEIPASS") and (Path(sys._MEIPASS) / "config" / "config.json").exists():
-            return Path(sys._MEIPASS) / "config" / "config.json"
-        if (exe_dir / "_internal" / "config" / "config.json").exists():
-            return exe_dir / "_internal" / "config" / "config.json"
-        return exe_dir / "config" / "config.json"
+        config_dir = exe_dir / "config"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        target = config_dir / "config.json"
+        if not target.exists():
+            seed_candidates = [exe_dir / "config.json"]
+            if hasattr(sys, "_MEIPASS"):
+                seed_candidates.append(Path(sys._MEIPASS) / "config" / "config.json")
+            seed_candidates.append(exe_dir / "_internal" / "config" / "config.json")
+            for src in seed_candidates:
+                if src.exists():
+                    try:
+                        shutil.copy2(src, target)
+                    except OSError:
+                        pass
+                    break
+        return target
     return Path(__file__).resolve().parent.parent / "config" / "config.json"
 
 
@@ -341,11 +351,16 @@ class BatchAnalyzeWorker(QThread):
     finished = pyqtSignal(dict)
     error = pyqtSignal(str)
 
-    def __init__(self, engine: TaggerEngine, image_paths: list, batch_size: int = 16):
+    def __init__(self, engine: TaggerEngine, image_paths: list, batch_size: int = 16, clip_engine: ClipAttributeEngine = None, custom_attrs: dict = None, tag_library: TagLibrary = None, include_advanced: bool = True, rotations: dict = None):
         super().__init__()
         self.engine = engine
         self.image_paths = image_paths
         self.batch_size = batch_size
+        self.clip_engine = clip_engine
+        self.custom_attrs = custom_attrs or {}
+        self.tag_library = tag_library
+        self.include_advanced = include_advanced
+        self.rotations = dict(rotations or {})
 
     def run(self):
         try:
@@ -355,8 +370,59 @@ class BatchAnalyzeWorker(QThread):
             results = self.engine.tag_images_batch(
                 self.image_paths,
                 batch_size=self.batch_size,
-                progress_callback=cb
+                progress_callback=cb,
+                rotations=self.rotations,
             )
+
+            # Optional CLIP custom attribute pass (supports optional 'when_tags' triggers)
+            if self.clip_engine and self.custom_attrs.get("enabled", False):
+                groups = [
+                    g for g in self.custom_attrs.get("groups", [])
+                    if g.get("enabled", True) and g.get("options") and (self.include_advanced or not g.get("advanced", False))
+                ]
+                if groups:
+                    threshold = float(self.custom_attrs.get("threshold", 0.65))
+                    total = len(self.image_paths)
+                    for idx, p in enumerate(self.image_paths, start=1):
+                        res = results.get(p)
+                        if not res or "error" in res:
+                            continue
+                        raw_tags = res.get("all_tags", [])
+                        detected_set = {normalize_tag(t) for t in raw_tags}
+                        if self.tag_library and raw_tags:
+                            proc = self.tag_library.process_tags(raw_tags, include_advanced=self.include_advanced)
+                            detected_set.update(normalize_tag(t) for t in proc.get("final_tags", []))
+
+                        clip_details = self.clip_engine.predict_attributes_detailed(
+                            p, groups, threshold=threshold, detected_tags=detected_set, include_advanced=self.include_advanced, rotation=self.rotations.get(p, 0)
+                        )
+                        if clip_details:
+                            self.progress.emit(idx, total, p, f"Checking custom attributes ({idx}/{total})...")
+                            res["clip_details"] = clip_details
+                            to_remove = set()
+                            for d in clip_details:
+                                if d["winner"] is not None and d.get("replace_tags"):
+                                    to_remove.update(normalize_tag(rt) for rt in d["replace_tags"])
+                            if to_remove:
+                                res["all_tags"] = [
+                                    t for t in res.get("all_tags", [])
+                                    if normalize_tag(t) not in to_remove
+                                    and (not self.tag_library or normalize_tag(self.tag_library.get_status(t)[1]) not in to_remove)
+                                ]
+                                gen_existing = res.get("general", {})
+                                for k in list(gen_existing.keys()):
+                                    if normalize_tag(k) in to_remove:
+                                        gen_existing.pop(k, None)
+                            attr_hits = [d["winner"] for d in clip_details if d["winner"] is not None]
+                            if attr_hits:
+                                res["clip_tags"] = {tag: score for tag, score in attr_hits}
+                                gen = res.setdefault("general", {})
+                                all_tags = res.setdefault("all_tags", [])
+                                for tag, score in attr_hits:
+                                    gen[tag] = max(gen.get(tag, 0.0), score)
+                                    if tag not in all_tags:
+                                        all_tags.append(tag)
+
             self.finished.emit(results)
         except Exception as e:
             self.error.emit(str(e))
@@ -720,6 +786,128 @@ class DropListWidget(QListWidget):
         else:
             super().dropEvent(event)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.doItemsLayout()
+
+
+class ImageListDelegate(QStyledItemDelegate):
+    """Custom delegate rendering filename and individually color-coded badge pills (1-line if it fits, else 2-line)."""
+
+    def _layout_metrics(self, option, meta, avail_w: int):
+        fname = meta.get("fname", "")
+        badges = meta.get("badges", [])
+
+        fname_font = QFont(option.font)
+        fname_font.setBold(False)
+        fm_fname = QFontMetrics(fname_font)
+
+        badge_font = QFont(option.font)
+        badge_font.setPointSize(max(option.font.pointSize() - 1, 8))
+        badge_font.setBold(True)
+        fm_badge = QFontMetrics(badge_font)
+
+        badges_total_w = sum(fm_badge.horizontalAdvance(t) + 12 + 5 for t, _ in badges)
+        fname_w = fm_fname.horizontalAdvance(fname)
+        one_line = (not badges) or (fname_w + 14 + badges_total_w <= avail_w)
+        return one_line, fname_font, fm_fname, badge_font, fm_badge
+
+    def sizeHint(self, option, index):
+        sz = super().sizeHint(option, index)
+        meta = index.data(Qt.ItemDataRole.UserRole + 1)
+        if not meta:
+            return sz
+        icon_w = option.decorationSize.width() if option.decorationSize.isValid() and option.decorationSize.width() > 0 else 0
+        icon_h = option.decorationSize.height() if option.decorationSize.isValid() and option.decorationSize.height() > 0 else 0
+        vp_w = option.widget.viewport().width() if option.widget else 340
+        avail_w = max(100, vp_w - (icon_w + 42 if icon_w > 0 else 36))
+        one_line, _, fm_fname, _, fm_badge = self._layout_metrics(option, meta, avail_w)
+
+        if one_line:
+            h = max(icon_h + 8, fm_fname.height() + 10, 28)
+        else:
+            badge_h = fm_badge.height() + 4
+            h = max(icon_h + 10, fm_fname.height() + 5 + badge_h + 12, 46)
+        return QSize(sz.width(), h)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index):
+        meta = index.data(Qt.ItemDataRole.UserRole + 1)
+        if not meta:
+            super().paint(painter, option, index)
+            return
+
+        # Draw selection, background, checkbox, and thumbnail icon without default text
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+
+        text_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, opt.widget)
+        if not text_rect.isValid():
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setClipRect(text_rect)
+
+        fname = meta.get("fname", "")
+        fname_color = QColor(meta.get("fname_color", "#e6edf3"))
+        badges = meta.get("badges", [])  # list of (text, hex_color)
+        one_line, fname_font, fm_fname, badge_font, fm_badge = self._layout_metrics(option, meta, max(20, text_rect.width() - 4))
+
+        if one_line:
+            # Single-line layout: filename on left + color-coded badge pills next to it
+            badges_total_w = sum(fm_badge.horizontalAdvance(t) + 12 + 5 for t, _ in badges)
+            avail_name_w = max(60, text_rect.width() - badges_total_w - 8)
+            painter.setFont(fname_font)
+            painter.setPen(fname_color)
+            elided_name = fm_fname.elidedText(fname, Qt.TextElideMode.ElideMiddle, avail_name_w)
+            name_w = min(avail_name_w, fm_fname.horizontalAdvance(elided_name))
+            painter.drawText(QRect(text_rect.left() + 2, text_rect.top(), name_w, text_rect.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_name)
+
+            if badges:
+                badge_h = fm_badge.height() + 4
+                by = text_rect.top() + max(0, (text_rect.height() - badge_h) // 2)
+                bx = text_rect.left() + name_w + 10
+                self._draw_badges(painter, badges, bx, by, badge_h, badge_font, fm_badge, text_rect.right() - 2)
+        else:
+            # Two-line layout when list section is too narrow for 1 line
+            line_h = fm_fname.height()
+            badge_h = fm_badge.height() + 4
+            total_h = line_h + 5 + badge_h if badges else line_h
+            top_y = text_rect.top() + max(0, (text_rect.height() - total_h) // 2)
+
+            painter.setFont(fname_font)
+            painter.setPen(fname_color)
+            elided_name = fm_fname.elidedText(fname, Qt.TextElideMode.ElideMiddle, max(20, text_rect.width() - 4))
+            painter.drawText(QRect(text_rect.left() + 2, top_y, text_rect.width() - 4, line_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_name)
+
+            if badges:
+                bx = text_rect.left() + 2
+                by = top_y + line_h + 5
+                self._draw_badges(painter, badges, bx, by, badge_h, badge_font, fm_badge, text_rect.right() - 2)
+
+        painter.restore()
+
+    def _draw_badges(self, painter: QPainter, badges: list, start_x: int, y: int, h: int, font: QFont, fm: QFontMetrics, max_x: int):
+        painter.setFont(font)
+        x = start_x
+        for b_text, hex_color in badges:
+            w = fm.horizontalAdvance(b_text) + 12
+            if x + w > max_x:
+                break
+            c = QColor(hex_color)
+            bg = QColor(c.red(), c.green(), c.blue(), 36)
+            border = QColor(c.red(), c.green(), c.blue(), 170)
+            rect = QRect(x, y, w, h)
+            painter.setBrush(bg)
+            painter.setPen(QPen(border, 1))
+            painter.drawRoundedRect(rect, 4, 4)
+            painter.setPen(c)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, b_text)
+            x += w + 5
+
 
 class ImagePreviewWidget(QFrame):
     """
@@ -743,7 +931,7 @@ class ImagePreviewWidget(QFrame):
         self.label.setStyleSheet("color: #6e7681; font-size: 13px; line-height: 1.4;")
         layout.addWidget(self.label)
 
-    def set_image(self, path: str):
+    def set_image(self, path: str, rotation: int = 0):
         if not path or not Path(path).exists():
             self.current_pixmap = None
             self.label.setPixmap(QPixmap())
@@ -765,6 +953,12 @@ class ImagePreviewWidget(QFrame):
                     data = img.tobytes("raw", "RGBA")
                     qimg2 = QImage(data, img.width, img.height, QImage.Format.Format_RGBA8888)
                     self.current_pixmap = QPixmap.fromImage(qimg2)
+
+            if rotation % 360 != 0 and self.current_pixmap and not self.current_pixmap.isNull():
+                self.current_pixmap = self.current_pixmap.transformed(
+                    QTransform().rotate(rotation % 360),
+                    Qt.TransformationMode.SmoothTransformation,
+                )
 
             self._update_scaled_pixmap()
         except Exception:
@@ -844,14 +1038,16 @@ class AliasPickerPopup(QDialog):
     Searchable dialog to select an approved parent tag to alias to,
     or to select an existing tag to link as an alias.
     """
-    def __init__(self, parent, source_tag: str, tag_library: TagLibrary, title: str = None, prompt: str = None, exclude_tags: list = None):
+    def __init__(self, parent, source_tag: str, tag_library: TagLibrary, title: str = None, prompt: str = None, exclude_tags: list = None, allow_create_new: bool = True):
         super().__init__(parent)
         self.setWindowTitle(title or f"Alias Tag: {format_tag(source_tag)}")
-        self.setFixedSize(460, 520)
+        self.setFixedSize(460, 590 if allow_create_new else 520)
         self.source_tag = source_tag
         self.tag_library = tag_library
         self.exclude_tags = set(self.tag_library.normalize(t) for t in (exclude_tags or [source_tag]))
+        self.allow_create_new = allow_create_new
         self.result_parent_tag = None
+        self.keep_original = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -892,7 +1088,7 @@ class AliasPickerPopup(QDialog):
                 border-color: #58a6ff;
             }
             QListWidget::item:selected {
-                background-color: #1f6feb33;
+                background-color: rgba(31, 111, 235, 0.2);
                 border-color: #58a6ff;
                 color: #58a6ff;
             }
@@ -901,14 +1097,77 @@ class AliasPickerPopup(QDialog):
         self.tag_list.itemSelectionChanged.connect(self._on_selection_changed)
         layout.addWidget(self.tag_list)
 
-        # Populate tags list: tuples of (tag, category)
+        # Populate tags list: tuples of (tag, category), hiding advanced tags when Advanced mode is OFF
+        win = parent.window() if hasattr(parent, "window") else parent
+        adv_enabled = getattr(parent, "advanced_tags_enabled", getattr(win, "advanced_tags_enabled", True))
         self.all_tags = []
         for cat in sorted(self.tag_library.approved.keys()):
             for tag in sorted(self.tag_library.approved[cat].keys()):
                 if self.tag_library.normalize(tag) not in self.exclude_tags:
-                    self.all_tags.append((tag, cat))
+                    if adv_enabled or not self.tag_library.is_advanced(tag):
+                        self.all_tags.append((tag, cat))
 
         self._filter_list(self.search_input.text())
+
+        if self.allow_create_new:
+            create_frame = QFrame()
+            create_frame.setStyleSheet("""
+                QFrame {
+                    background-color: #161b22;
+                    border: 1px solid #30363d;
+                    border-radius: 6px;
+                }
+            """)
+            create_layout = QVBoxLayout(create_frame)
+            create_layout.setContentsMargins(10, 8, 10, 8)
+            create_layout.setSpacing(6)
+
+            create_lbl = QLabel(f"Or make a new tag to map <b>{format_tag(source_tag)}</b> to:")
+            create_lbl.setStyleSheet("color: #8b949e; font-size: 11px; border: none; background: transparent;")
+            create_layout.addWidget(create_lbl)
+
+            create_row = QHBoxLayout()
+            create_row.setSpacing(6)
+
+            self.new_tag_input = QLineEdit()
+            self.new_tag_input.setPlaceholderText("New tag name...")
+            self.new_tag_input.textChanged.connect(self._on_new_tag_text_changed)
+            self.new_tag_input.returnPressed.connect(self._create_and_alias)
+            create_row.addWidget(self.new_tag_input, stretch=2)
+
+            self.new_tag_cat_combo = QComboBox()
+            self.new_tag_cat_combo.addItems(sorted(self.tag_library.approved.keys()) or ["General"])
+            self.new_tag_cat_combo.setMinimumWidth(115)
+            create_row.addWidget(self.new_tag_cat_combo, stretch=1)
+
+            self.create_alias_btn = QPushButton("➕ Create & Alias")
+            self.create_alias_btn.setEnabled(False)
+            self.create_alias_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #1f6feb;
+                    color: #ffffff;
+                    font-weight: 600;
+                    padding: 5px 10px;
+                    border-radius: 5px;
+                    border: none;
+                    font-size: 11px;
+                }
+                QPushButton:hover { background-color: #388bfd; }
+                QPushButton:disabled { background-color: #21262d; color: #484f58; }
+            """)
+            self.create_alias_btn.clicked.connect(self._create_and_alias)
+            create_row.addWidget(self.create_alias_btn)
+
+            create_layout.addLayout(create_row)
+            layout.addWidget(create_frame)
+
+            self.keep_original_chk = QCheckBox(f"Keep original tag ('{format_tag(source_tag)}') as well")
+            self.keep_original_chk.setToolTip(
+                "Unchecked: Standard alias replacement (only the parent tag is kept/written)\n"
+                "Checked: Keeps the original tag AND adds a rule to also add the parent tag"
+            )
+            self.keep_original_chk.setStyleSheet("color: #e6edf3; font-size: 11px;")
+            layout.addWidget(self.keep_original_chk)
 
         # Buttons at bottom
         btn_layout = QHBoxLayout()
@@ -939,9 +1198,9 @@ class AliasPickerPopup(QDialog):
 
     def _filter_list(self, query: str):
         self.tag_list.clear()
-        q = query.strip().lower()
+        q = query.strip().lower().replace("_", " ")
         for tag, cat in self.all_tags:
-            if not q or q in tag.lower() or q in cat.lower():
+            if not q or q in tag.lower().replace("_", " ") or q in cat.lower().replace("_", " "):
                 item = QListWidgetItem(f"{format_tag(tag)}  ({cat})")
                 item.setData(Qt.ItemDataRole.UserRole, tag)
                 self.tag_list.addItem(item)
@@ -957,7 +1216,1006 @@ class AliasPickerPopup(QDialog):
         item = self.tag_list.currentItem()
         if item:
             self.result_parent_tag = item.data(Qt.ItemDataRole.UserRole)
+            self.keep_original = hasattr(self, "keep_original_chk") and self.keep_original_chk.isChecked()
             self.accept()
+
+    def _on_new_tag_text_changed(self, text: str):
+        if hasattr(self, "create_alias_btn"):
+            self.create_alias_btn.setEnabled(bool(text.strip()))
+
+    def _create_and_alias(self):
+        if not hasattr(self, "new_tag_input"):
+            return
+        raw_name = self.new_tag_input.text().strip()
+        if not raw_name:
+            return
+        norm_new = self.tag_library.normalize(raw_name)
+        if norm_new in self.exclude_tags:
+            QMessageBox.warning(self, "Invalid Tag", "Cannot alias a tag to itself.")
+            return
+        cat = self.new_tag_cat_combo.currentText() or "General"
+        self.tag_library.approve_tag(norm_new, cat)
+        self.result_parent_tag = norm_new
+        self.keep_original = hasattr(self, "keep_original_chk") and self.keep_original_chk.isChecked()
+        self.accept()
+
+
+class TagRuleDialog(QDialog):
+    """Dialog to create a Tag Rule: When ALL condition tags are present -> also add target tag(s)."""
+
+    def __init__(self, parent, tag_library: TagLibrary, initial_when_tag: str = None, existing_rule: dict = None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit Tag Rule (Linked Tags)" if existing_rule else "Add Tag Rule (Linked Tags)")
+        self.setMinimumSize(680, 460)
+        self.resize(700, 470)
+        self.tag_library = tag_library
+        self.when_tags = []
+        self.add_tags = []
+        self.result_when = []
+        self.result_add = []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        desc = QLabel(
+            "When <b>ALL</b> condition tags are detected on an image, automatically add the target tag(s) "
+            "while keeping the original tags."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #8b949e; font-size: 12px;")
+        layout.addWidget(desc)
+
+        # Build autocomplete suggestions from approved tags
+        win = parent.window() if hasattr(parent, "window") else parent
+        adv_enabled = getattr(parent, "advanced_tags_enabled", getattr(win, "advanced_tags_enabled", True))
+        suggestions = []
+        for _, tags_dict in self.tag_library.approved.items():
+            for t in tags_dict:
+                if adv_enabled or not self.tag_library.is_advanced(t):
+                    suggestions.append(format_tag(t))
+        suggestions = sorted(set(suggestions), key=str.lower)
+
+        # Section 1: When ALL of these tags are present
+        when_lbl = QLabel("<b>1. When image has ALL of these tags:</b>")
+        when_lbl.setStyleSheet("color: #58a6ff; font-size: 12px;")
+        layout.addWidget(when_lbl)
+
+        when_row = QHBoxLayout()
+        when_row.setSpacing(6)
+        self.when_input = self._make_tag_input("Type condition tag (Tab / Enter to add)...", suggestions)
+        self.when_input.tag_submitted.connect(lambda t: self._add_chip_tag(t, is_when=True))
+        when_row.addWidget(self.when_input, stretch=1)
+
+        when_add_btn = QPushButton("+ Add")
+        when_add_btn.setFixedHeight(26)
+        when_add_btn.clicked.connect(self.when_input._submit)
+        when_row.addWidget(when_add_btn)
+        layout.addLayout(when_row)
+
+        self.when_chips = FlowContainer(margin=2, spacing=5)
+        layout.addWidget(self.when_chips)
+
+        # Section 2: Also add these tags (existing or brand new)
+        add_lbl = QLabel("<b>2. Also add these tag(s)</b> <span style='color:#8b949e; font-size:11px;'>(pick existing or type a new tag name)</span>:")
+        add_lbl.setStyleSheet("color: #3fb950; font-size: 12px;")
+        layout.addWidget(add_lbl)
+
+        add_row = QHBoxLayout()
+        add_row.setSpacing(6)
+        self.add_input = self._make_tag_input("Existing or new tag name...", suggestions)
+        self.add_input.tag_submitted.connect(lambda t: self._add_chip_tag(t, is_when=False))
+        add_row.addWidget(self.add_input, stretch=2)
+
+        self.target_cat_combo = QComboBox()
+        self.target_cat_combo.addItems(sorted(self.tag_library.approved.keys()) or ["General"])
+        self.target_cat_combo.setToolTip("Category used if the target tag is new to the library")
+        add_row.addWidget(self.target_cat_combo, stretch=1)
+
+        target_add_btn = QPushButton("+ Add")
+        target_add_btn.setFixedHeight(26)
+        target_add_btn.clicked.connect(self.add_input._submit)
+        add_row.addWidget(target_add_btn)
+        layout.addLayout(add_row)
+
+        self.add_chips = FlowContainer(margin=2, spacing=5)
+        layout.addWidget(self.add_chips)
+
+        self.rule_adv_chk = QCheckBox("◆ Mark as Advanced Rule (hidden & disabled when Advanced is OFF)")
+        self.rule_adv_chk.setStyleSheet("color: #f85149; font-weight: 600; font-size: 11px;")
+        layout.addWidget(self.rule_adv_chk)
+        self.result_advanced = False
+
+        layout.addStretch()
+
+        # Bottom buttons
+        btn_row = QHBoxLayout()
+        test_prompts_btn = QPushButton("🧪 Test Prompts")
+        test_prompts_btn.setToolTip("Test these prompts against sample images and tweak wording")
+        test_prompts_btn.clicked.connect(self._on_test_prompts)
+        btn_row.addWidget(test_prompts_btn)
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        self.save_btn = QPushButton("✓ Save Rule")
+        self.save_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #238636;
+                color: #ffffff;
+                font-weight: 600;
+                padding: 6px 16px;
+                border-radius: 6px;
+                border: none;
+            }
+            QPushButton:hover { background-color: #2ea043; }
+            QPushButton:disabled { background-color: #21262d; color: #484f58; }
+        """)
+        self.save_btn.clicked.connect(self._on_save)
+        btn_row.addWidget(self.save_btn)
+        layout.addLayout(btn_row)
+
+        if existing_rule:
+            for w in existing_rule.get("when", []):
+                self._add_chip_tag(w, is_when=True)
+            for a in existing_rule.get("add", []):
+                self._add_chip_tag(a, is_when=False)
+            self.rule_adv_chk.setChecked(bool(existing_rule.get("advanced", False)))
+        elif initial_when_tag:
+            self._add_chip_tag(initial_when_tag, is_when=True)
+        self._refresh_chips()
+
+    def _make_tag_input(self, placeholder: str, suggestions: list) -> "TagInputLineEdit":
+        edit = TagInputLineEdit()
+        edit.setPlaceholderText(placeholder)
+        comp = QCompleter(suggestions, edit)
+        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        comp.setFilterMode(Qt.MatchFlag.MatchContains)
+        comp.popup().setStyleSheet("""
+            QListView {
+                background-color: #161b22;
+                color: #e6edf3;
+                border: 1px solid #30363d;
+                selection-background-color: #1f6feb;
+                selection-color: #ffffff;
+                font-size: 11px;
+                padding: 2px;
+            }
+        """)
+        edit.setCompleter(comp)
+        return edit
+
+    def _add_chip_tag(self, raw_tag: str, is_when: bool):
+        norm = self.tag_library.normalize(raw_tag)
+        if not norm:
+            return
+        status, final_tag, _ = self.tag_library.get_status(raw_tag)
+        if status == "approved":
+            norm = self.tag_library.normalize(final_tag)
+        target_list = self.when_tags if is_when else self.add_tags
+        if norm not in target_list:
+            target_list.append(norm)
+        self._refresh_chips()
+
+    def _remove_chip_tag(self, norm: str, is_when: bool):
+        target_list = self.when_tags if is_when else self.add_tags
+        if norm in target_list:
+            target_list.remove(norm)
+        self._refresh_chips()
+
+    def _refresh_chips(self):
+        for container, items, is_when, color in (
+            (self.when_chips, self.when_tags, True, "#58a6ff"),
+            (self.add_chips, self.add_tags, False, "#3fb950"),
+        ):
+            while container.flow.count():
+                w = container.flow.takeAt(0).widget()
+                if w:
+                    w.deleteLater()
+            for norm in items:
+                btn = QPushButton(f"{format_tag(norm)}  ✕")
+                btn.setStyleSheet(f"""
+                    QPushButton {{
+                        background-color: #21262d;
+                        color: {color};
+                        border: 1px solid {color};
+                        border-radius: 4px;
+                        padding: 2px 8px;
+                        font-family: Consolas;
+                        font-size: 11px;
+                    }}
+                    QPushButton:hover {{ background-color: rgba(248, 81, 73, 0.2); color: #f85149; border-color: #f85149; }}
+                """)
+                btn.clicked.connect(lambda _, t=norm, w_flag=is_when: self._remove_chip_tag(t, w_flag))
+                container.addWidget(btn)
+
+    def _on_test_prompts(self):
+        cur_opts = [
+            {"tag": te.text().strip(), "prompt": pe.text().strip()}
+            for te, pe in self.option_rows
+            if te.text().strip() or pe.text().strip()
+        ]
+        cur_gate = {
+            "yes_prompt": self.gate_yes_input.text().strip(),
+            "no_prompt": self.gate_no_input.text().strip(),
+        }
+        dlg = ClipPromptTesterDialog(self, options=cur_opts, gate_check=cur_gate, apply_mode=True)
+        if dlg.exec() and dlg.applied_options:
+            for i in reversed(range(self.options_layout.count())):
+                item = self.options_layout.takeAt(i)
+                if item.layout():
+                    while item.layout().count():
+                        w = item.layout().takeAt(0).widget()
+                        if w:
+                            w.deleteLater()
+            self.option_rows.clear()
+            for opt in dlg.applied_options:
+                self._add_option_row("Tag name (blank = no tag)", "CLIP prompt description...", opt.get("tag", ""), opt.get("prompt", ""))
+            if dlg.applied_gate:
+                self.gate_yes_input.setText(dlg.applied_gate.get("yes_prompt", ""))
+                self.gate_no_input.setText(dlg.applied_gate.get("no_prompt", ""))
+
+    def _on_save(self):
+        if self.when_input.text().strip():
+            self.when_input._submit()
+        if self.add_input.text().strip():
+            self.add_input._submit()
+        if not self.when_tags or not self.add_tags:
+            QMessageBox.warning(self, "Incomplete Rule", "Please enter at least one condition tag and one target tag.")
+            return
+        cat = self.target_cat_combo.currentText() or "General"
+        for t in self.add_tags:
+            if not self.tag_library.get_tag_category(t):
+                self.tag_library.approve_tag(t, cat)
+        self.result_when = list(self.when_tags)
+        self.result_add = list(self.add_tags)
+        self.result_advanced = self.rule_adv_chk.isChecked()
+        self.accept()
+
+
+class MultiTagLineEdit(QLineEdit):
+    """QLineEdit supporting comma-separated tag autocomplete from the tag library."""
+
+    def __init__(self, suggestions: list, parent=None):
+        super().__init__(parent)
+        self._completer = QCompleter(suggestions, self)
+        self._completer.setWidget(self)
+        self._completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self._completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self._completer.popup().setStyleSheet("""
+            QListView {
+                background-color: #161b22;
+                color: #e6edf3;
+                border: 1px solid #30363d;
+                selection-background-color: #1f6feb;
+                selection-color: #ffffff;
+                font-size: 11px;
+                padding: 2px;
+            }
+        """)
+        self._completer.activated[str].connect(self._insert_completion)
+        self.textEdited.connect(self._on_text_edited)
+
+    def _on_text_edited(self, text: str):
+        _, _, token = text.rpartition(",")
+        prefix = token.lstrip()
+        if not prefix:
+            self._completer.popup().hide()
+            return
+        self._completer.setCompletionPrefix(prefix)
+        popup = self._completer.popup()
+        popup.setCurrentIndex(self._completer.completionModel().index(0, 0))
+        cr = self.cursorRect()
+        cr.setWidth(max(220, self.width() // 2))
+        self._completer.complete(cr)
+
+    def _insert_completion(self, completion: str):
+        head, sep, _ = self.text().rpartition(",")
+        if sep:
+            new_text = f"{head.rstrip()}, {completion}, "
+        else:
+            new_text = f"{completion}, "
+        self.setText(new_text)
+        self.setCursorPosition(len(new_text))
+
+    def keyPressEvent(self, event):
+        if self._completer.popup().isVisible():
+            if event.key() in (Qt.Key.Key_Enter, Qt.Key.Key_Return, Qt.Key.Key_Tab):
+                idx = self._completer.popup().currentIndex()
+                if idx.isValid():
+                    self._insert_completion(idx.data())
+                    self._completer.popup().hide()
+                    event.accept()
+                    return
+            elif event.key() == Qt.Key.Key_Escape:
+                self._completer.popup().hide()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+
+class ClipPromptTesterDialog(QDialog):
+    """Interactive sandbox to test CLIP prompt wordings across one or more images."""
+
+    def __init__(self, parent=None, options: list = None, gate_check: dict = None, threshold: float = 0.65, clip_engine: ClipAttributeEngine = None, apply_mode: bool = False):
+        super().__init__(parent)
+        self.setWindowTitle("CLIP Prompt Tester")
+        self.setMinimumSize(860, 620)
+        self.resize(920, 660)
+        self.setAcceptDrops(True)
+        self.apply_mode = apply_mode
+        self.applied_options = None
+        self.applied_gate = None
+
+        win = parent.window() if parent and hasattr(parent, "window") else None
+        self.clip_engine = clip_engine or getattr(win, "clip_engine", None) or ClipAttributeEngine()
+        self._embed_cache = {}
+        self._thumb_cache = {}
+        self.image_paths = []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        desc = QLabel(
+            "Test competing CLIP prompts against sample photos to find the clearest wording. "
+            "Image embeddings are cached after the first run so tweaking prompts re-scores instantly."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #8b949e; font-size: 12px;")
+        layout.addWidget(desc)
+
+        # Test Images row
+        img_hdr = QHBoxLayout()
+        img_lbl = QLabel("<b>Test Images (drag &amp; drop photos here):</b>")
+        img_lbl.setStyleSheet("color: #58a6ff; font-size: 12px;")
+        img_hdr.addWidget(img_lbl)
+        img_hdr.addStretch()
+
+        sel_path = getattr(win, "selected_path", None)
+        add_cur_btn = QPushButton("📌 Use Selected Photo")
+        add_cur_btn.setEnabled(bool(sel_path))
+        add_cur_btn.clicked.connect(lambda: self._add_images([sel_path]) if sel_path else None)
+        img_hdr.addWidget(add_cur_btn)
+
+        add_imgs_btn = QPushButton("➕ Add Image(s)...")
+        add_imgs_btn.clicked.connect(self._browse_images)
+        img_hdr.addWidget(add_imgs_btn)
+
+        clear_imgs_btn = QPushButton("Clear")
+        clear_imgs_btn.clicked.connect(self._clear_images)
+        img_hdr.addWidget(clear_imgs_btn)
+        layout.addLayout(img_hdr)
+
+        self.images_list = QListWidget()
+        self.images_list.setAcceptDrops(False)
+        self.images_list.setIconSize(QSize(40, 40))
+        self.images_list.setMaximumHeight(124)
+        self.images_list.setStyleSheet("""
+            QListWidget {
+                background-color: #0d1117;
+                border: 1px solid #30363d;
+                border-radius: 6px;
+                padding: 4px;
+                color: #e6edf3;
+                font-size: 11px;
+            }
+        """)
+        layout.addWidget(self.images_list)
+
+        # Optional Gate Check
+        gate_lbl = QLabel("<b>Optional Pre-Check Gate:</b>")
+        gate_lbl.setStyleSheet("color: #d29922; font-size: 12px;")
+        layout.addWidget(gate_lbl)
+        gate_row = QHBoxLayout()
+        gate_row.setSpacing(6)
+        self.gate_yes_edit = QLineEdit((gate_check or {}).get("yes_prompt", ""))
+        self.gate_yes_edit.setPlaceholderText("Pass prompt (optional)")
+        self.gate_no_edit = QLineEdit((gate_check or {}).get("no_prompt", ""))
+        self.gate_no_edit.setPlaceholderText("Fail prompt (optional)")
+        gate_row.addWidget(self.gate_yes_edit, stretch=1)
+        gate_row.addWidget(self.gate_no_edit, stretch=1)
+        layout.addLayout(gate_row)
+
+        # Prompts to compare
+        p_hdr = QHBoxLayout()
+        p_lbl = QLabel("<b>Prompts to Compare (softmaxed to 100%):</b>")
+        p_lbl.setStyleSheet("color: #58a6ff; font-size: 12px;")
+        p_hdr.addWidget(p_lbl)
+        p_hdr.addStretch()
+        p_hdr.addWidget(QLabel("Threshold:"))
+        self.thresh_combo = QComboBox()
+        for val in (0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90):
+            self.thresh_combo.addItem(f"{int(val * 100)}%", val)
+        t_idx = self.thresh_combo.findData(round(float(threshold), 2))
+        self.thresh_combo.setCurrentIndex(t_idx if t_idx >= 0 else 3)
+        p_hdr.addWidget(self.thresh_combo)
+        add_p_btn = QPushButton("➕ Add Prompt")
+        add_p_btn.clicked.connect(lambda: self._add_prompt_row("", ""))
+        p_hdr.addWidget(add_p_btn)
+        layout.addLayout(p_hdr)
+
+        self.prompts_container = QWidget()
+        self.prompts_layout = QVBoxLayout(self.prompts_container)
+        self.prompts_layout.setContentsMargins(0, 0, 0, 0)
+        self.prompts_layout.setSpacing(6)
+        layout.addWidget(self.prompts_container)
+
+        self.prompt_rows = []
+        if options:
+            for opt in options:
+                self._add_prompt_row(opt.get("tag", ""), opt.get("prompt", ""))
+        else:
+            self._add_prompt_row("golden_hour", "a warm outdoor photo bathed in golden hour sunlight")
+            self._add_prompt_row("", "an outdoor photo under cool, overcast cloudy skies")
+
+        # Run button + Results
+        run_row = QHBoxLayout()
+        self.run_btn = QPushButton("⚡ Run CLIP Test")
+        self.run_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #1f6feb;
+                color: #ffffff;
+                font-weight: 600;
+                padding: 7px 18px;
+                border-radius: 6px;
+                border: none;
+            }
+            QPushButton:hover { background-color: #388bfd; }
+        """)
+        self.run_btn.clicked.connect(self._run_test)
+        run_row.addWidget(self.run_btn)
+        self.status_lbl = QLabel("")
+        self.status_lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
+        run_row.addWidget(self.status_lbl, stretch=1)
+        layout.addLayout(run_row)
+
+        self.results_box = QTextBrowser()
+        self.results_box.setStyleSheet("""
+            QTextBrowser {
+                background-color: #0d1117;
+                border: 1px solid #30363d;
+                border-radius: 6px;
+                padding: 8px;
+                color: #e6edf3;
+                font-size: 12px;
+            }
+        """)
+        self.results_box.setHtml("<span style='color:#8b949e;'>Add one or more images and click <b>⚡ Run CLIP Test</b> to see scores.</span>")
+        layout.addWidget(self.results_box, stretch=1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        if self.apply_mode:
+            apply_btn = QPushButton("✓ Apply Prompts to Rule")
+            apply_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #238636;
+                    color: #ffffff;
+                    font-weight: 600;
+                    padding: 6px 16px;
+                    border-radius: 6px;
+                    border: none;
+                }
+                QPushButton:hover { background-color: #2ea043; }
+            """)
+            apply_btn.clicked.connect(self._apply_and_close)
+            btn_row.addWidget(apply_btn)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.reject)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        if sel_path:
+            self._add_images([sel_path])
+
+    def _add_prompt_row(self, tag_val: str = "", prompt_val: str = ""):
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        tag_edit = QLineEdit(tag_val)
+        tag_edit.setPlaceholderText("Label / tag (blank = (no tag))")
+        prompt_edit = QLineEdit(prompt_val)
+        prompt_edit.setPlaceholderText("CLIP prompt description...")
+        row.addWidget(tag_edit, stretch=1)
+        row.addWidget(prompt_edit, stretch=3)
+        self.prompts_layout.addLayout(row)
+        self.prompt_rows.append((tag_edit, prompt_edit))
+
+    def _browse_images(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Select Test Image(s)", "", "Images (*.jpg *.jpeg *.png *.webp *.bmp);;All Files (*.*)"
+        )
+        if files:
+            self._add_images(files)
+
+    def _get_thumb_assets(self, path: str):
+        if path in self._thumb_cache:
+            return self._thumb_cache[path]
+        icon = QIcon()
+        data_uri = ""
+        try:
+            import base64, io
+            from PIL import Image, ImageOps
+            with Image.open(path) as im:
+                im = ImageOps.exif_transpose(im) or im
+                im = im.convert("RGB")
+                im.thumbnail((64, 64), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=85)
+                raw = buf.getvalue()
+                data_uri = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+                pm = QPixmap()
+                pm.loadFromData(raw, "JPEG")
+                icon = QIcon(pm.scaled(40, 40, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        except Exception:
+            pm = QPixmap(path)
+            if not pm.isNull():
+                icon = QIcon(pm.scaled(40, 40, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self._thumb_cache[path] = (icon, data_uri)
+        return icon, data_uri
+
+    def _add_images(self, paths: list):
+        for p in paths:
+            if p and p not in self.image_paths and os.path.exists(p):
+                self.image_paths.append(p)
+                icon, _ = self._get_thumb_assets(p)
+                item = QListWidgetItem(icon, f"{Path(p).name}   —   {p}")
+                item.setData(Qt.ItemDataRole.UserRole, p)
+                self.images_list.addItem(item)
+
+    def _clear_images(self):
+        self.image_paths.clear()
+        self.images_list.clear()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event):
+        exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+        dropped = []
+        for url in event.mimeData().urls():
+            if not url.isLocalFile():
+                continue
+            p = Path(url.toLocalFile())
+            if p.is_file() and p.suffix.lower() in exts:
+                dropped.append(str(p))
+            elif p.is_dir():
+                for child in sorted(p.iterdir()):
+                    if child.is_file() and child.suffix.lower() in exts:
+                        dropped.append(str(child))
+        if dropped:
+            self._add_images(dropped)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def _run_test(self):
+        if not self.image_paths:
+            QMessageBox.warning(self, "No Images", "Please add at least one test image.")
+            return
+        options = []
+        for tag_edit, prompt_edit in self.prompt_rows:
+            p = prompt_edit.text().strip()
+            if p:
+                options.append({"tag": tag_edit.text().strip(), "prompt": p})
+        if not options:
+            QMessageBox.warning(self, "No Prompts", "Please enter at least one CLIP prompt.")
+            return
+
+        threshold = float(self.thresh_combo.currentData() or 0.65)
+        gate_yes = self.gate_yes_edit.text().strip()
+        gate_no = self.gate_no_edit.text().strip() or "a general photo"
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.status_lbl.setText("Running CLIP...")
+        QApplication.processEvents()
+        try:
+            import numpy as np
+            self.clip_engine.ensure_loaded()
+            prompts = [o["prompt"] for o in options]
+            single_mode = len(prompts) == 1
+            if single_mode:
+                prompts.append("a general photo")
+            text_embeds = self.clip_engine._encode_texts(prompts)
+            labels = [(o["tag"] or "(no tag)") for o in options]
+
+            gate_embeds = self.clip_engine._encode_texts([gate_yes, gate_no]) if gate_yes else None
+
+            html_parts = []
+            for p in self.image_paths:
+                if p not in self._embed_cache:
+                    px = self.clip_engine._preprocess_image(p)
+                    emb = self.clip_engine.vis_sess.run(None, {"pixel_values": px})[0]
+                    emb = emb / np.linalg.norm(emb, axis=-1, keepdims=True)
+                    self._embed_cache[p] = emb
+                img_embed = self._embed_cache[p]
+
+                gate_html = ""
+                if gate_embeds is not None:
+                    gl = (img_embed @ gate_embeds.T)[0] * 100.0
+                    ge = np.exp(gl - np.max(gl))
+                    gp = ge / ge.sum()
+                    gs = float(gp[0])
+                    passed_g = gs >= threshold
+                    gcol = "#3fb950" if passed_g else "#f0883e"
+                    gtxt = f"Gate {'✓' if passed_g else '✗'}: {gs*100:.1f}% vs {float(gp[1])*100:.1f}%"
+                    gate_html = f" &nbsp;<span style='color:{gcol}; font-weight:600;'>[{gtxt}]</span>"
+
+                logits = (img_embed @ text_embeds.T)[0] * 100.0
+                exp = np.exp(logits - np.max(logits))
+                probs = exp / exp.sum()
+                if single_mode:
+                    scores = [(labels[0], float(probs[0]))]
+                else:
+                    scores = [(labels[i], float(probs[i])) for i in range(len(options))]
+                scores.sort(key=lambda x: x[1], reverse=True)
+
+                best_lbl, best_sc = scores[0]
+                passed = best_lbl != "(no tag)" and best_sc >= threshold
+                score_badges = []
+                for lbl, sc in scores:
+                    is_win = (lbl == best_lbl and passed)
+                    col = "#3fb950" if is_win else ("#f0883e" if lbl == best_lbl else "#8b949e")
+                    score_badges.append(f"<span style='color:{col}; font-weight:600;'>{lbl}: {sc*100:.1f}%</span>")
+                _, thumb_uri = self._get_thumb_assets(p)
+                thumb_cell = f"<td width='70' valign='middle'><img src='{thumb_uri}' style='border-radius:4px;'></td>" if thumb_uri else ""
+                html_parts.append(
+                    f"<div style='margin-bottom:8px; padding:6px 8px; background:#161b22; border:1px solid #21262d; border-radius:6px;'>"
+                    f"<table cellspacing='0' cellpadding='2'><tr>{thumb_cell}"
+                    f"<td valign='middle'><b style='color:#e6edf3;'>{Path(p).name}</b>{gate_html}<br>"
+                    f"{' &nbsp;|&nbsp; '.join(score_badges)}</td></tr></table></div>"
+                )
+
+            self.results_box.setHtml("".join(html_parts))
+            self.status_lbl.setText(f"Tested {len(self.image_paths)} image(s) ✓")
+        except Exception as e:
+            self.results_box.setHtml(f"<span style='color:#f85149;'>Error: {e}</span>")
+            self.status_lbl.setText("Test failed")
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _apply_and_close(self):
+        self.applied_options = [
+            {"tag": te.text().strip(), "prompt": pe.text().strip()}
+            for te, pe in self.prompt_rows
+            if pe.text().strip()
+        ]
+        self.applied_gate = {
+            "yes_prompt": self.gate_yes_edit.text().strip(),
+            "no_prompt": self.gate_no_edit.text().strip(),
+        }
+        self.accept()
+
+
+class AttributeGroupDialog(QDialog):
+    """Dialog to create or edit a CLIP custom attribute group (competing tag + prompt options)."""
+
+    def __init__(self, parent, tag_library: TagLibrary, existing_group: dict = None):
+        super().__init__(parent)
+        self.existing_group = existing_group
+        self.setWindowTitle("Edit Custom Attribute Group (CLIP)" if existing_group else "Add Custom Attribute Group (CLIP)")
+        self.setMinimumSize(780, 520)
+        self.resize(840, 540)
+        self.tag_library = tag_library
+        self.result_group = None
+
+        win = parent.window() if hasattr(parent, "window") else parent
+        adv_enabled = getattr(parent, "advanced_tags_enabled", getattr(win, "advanced_tags_enabled", True))
+        suggestions = []
+        for _, tags_dict in self.tag_library.approved.items():
+            for t in tags_dict:
+                if adv_enabled or not self.tag_library.is_advanced(t):
+                    suggestions.append(format_tag(t))
+        self._tag_suggestions = sorted(set(suggestions), key=str.lower)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        desc = QLabel(
+            "Define competing attributes (e.g. <b>golden_hour</b> vs <b>overcast</b>, or <b>night</b> vs <b>daytime</b>). "
+            "CLIP scores each prompt against the image and emits the winning tag if it passes the threshold."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #8b949e; font-size: 12px;")
+        layout.addWidget(desc)
+
+        name_row = QHBoxLayout()
+        name_row.addWidget(QLabel("Group Name:"))
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("e.g. Lighting, Time of Day, Weather, Mood...")
+        name_row.addWidget(self.name_input, stretch=2)
+
+        name_row.addWidget(QLabel("Category:"))
+        self.cat_combo = QComboBox()
+        self.cat_combo.addItems(sorted(self.tag_library.approved.keys()) or ["General"])
+        self.cat_combo.setToolTip("New tags are automatically approved into this category")
+        name_row.addWidget(self.cat_combo, stretch=1)
+        layout.addLayout(name_row)
+
+        when_hdr = QHBoxLayout()
+        when_lbl = QLabel("<b>Trigger Conditions (OR within a row, AND between rows):</b>")
+        when_lbl.setStyleSheet("color: #58a6ff; font-size: 12px;")
+        when_hdr.addWidget(when_lbl)
+        when_hdr.addStretch()
+        add_and_btn = QPushButton("➕ Add AND Condition")
+        add_and_btn.setToolTip("Require at least one tag from this row AND at least one tag from each additional row")
+        add_and_btn.clicked.connect(lambda: self._add_when_row())
+        when_hdr.addWidget(add_and_btn)
+        layout.addLayout(when_hdr)
+
+        self.when_container = QWidget()
+        self.when_layout = QVBoxLayout(self.when_container)
+        self.when_layout.setContentsMargins(0, 0, 0, 0)
+        self.when_layout.setSpacing(6)
+        layout.addWidget(self.when_container)
+        self.when_rows = []
+
+        nor_row = QHBoxLayout()
+        nor_row.setSpacing(6)
+        nor_lbl = QLabel("NOR (skip):")
+        nor_lbl.setFixedWidth(74)
+        nor_lbl.setStyleSheet("color: #f85149; font-weight: 600;")
+        self.exclude_input = MultiTagLineEdit(self._tag_suggestions)
+        self.exclude_input.setPlaceholderText("Optional: e.g. monochrome, night, indoor (skip if ANY matches)")
+        self.exclude_input.setToolTip("Comma-separated tags (NOR): if ANY of these tags is detected, do NOT run this check")
+        nor_row.addWidget(nor_lbl)
+        nor_row.addWidget(self.exclude_input, stretch=1)
+        layout.addLayout(nor_row)
+
+        rep_row = QHBoxLayout()
+        rep_row.setSpacing(6)
+        rep_lbl = QLabel("Replace tag:")
+        rep_lbl.setFixedWidth(74)
+        rep_lbl.setStyleSheet("color: #d29922; font-weight: 600;")
+        self.replace_input = MultiTagLineEdit(self._tag_suggestions)
+        self.replace_input.setPlaceholderText("Optional: e.g. man (remove these tags if CLIP picks a winning tag)")
+        self.replace_input.setToolTip("Comma-separated tags to remove and replace with the winning tag when CLIP passes")
+        rep_row.addWidget(rep_lbl)
+        rep_row.addWidget(self.replace_input, stretch=1)
+        layout.addLayout(rep_row)
+
+        gate_lbl = QLabel("<b>Pre-Check Gate (optional — must pass before main options run):</b>")
+        gate_lbl.setStyleSheet("color: #d29922; font-size: 12px;")
+        layout.addWidget(gate_lbl)
+
+        gate_row = QHBoxLayout()
+        gate_row.setSpacing(6)
+        self.gate_yes_input = QLineEdit()
+        self.gate_yes_input.setPlaceholderText("Pass prompt (e.g. an outdoor photo taken during daytime)")
+        self.gate_yes_input.setToolTip("Optional: CLIP must score this prompt >= threshold vs the Fail prompt before checking Options")
+        self.gate_no_input = QLineEdit()
+        self.gate_no_input.setPlaceholderText("Fail prompt (e.g. an indoor photo or dark nighttime scene)")
+        self.gate_no_input.setToolTip("Optional contrasting prompt for the Pre-Check Gate (leave blank for 'a general photo')")
+        gate_row.addWidget(self.gate_yes_input, stretch=1)
+        gate_row.addWidget(self.gate_no_input, stretch=1)
+        layout.addLayout(gate_row)
+
+        opts_lbl = QLabel("<b>Options (Tag → Descriptive CLIP Prompt):</b>")
+        opts_lbl.setStyleSheet("color: #58a6ff; font-size: 12px;")
+        layout.addWidget(opts_lbl)
+
+        self.options_container = QWidget()
+        self.options_layout = QVBoxLayout(self.options_container)
+        self.options_layout.setContentsMargins(0, 0, 0, 0)
+        self.options_layout.setSpacing(6)
+        layout.addWidget(self.options_container)
+
+        self.option_rows = []
+        if existing_group:
+            self.name_input.setText(existing_group.get("name", ""))
+            raw_when = existing_group.get("when_tags", [])
+            if raw_when and all(isinstance(x, str) for x in raw_when):
+                when_groups = [raw_when]
+            else:
+                when_groups = [g for g in raw_when if isinstance(g, (list, tuple)) and g]
+            if when_groups:
+                for wg in when_groups:
+                    self._add_when_row(", ".join(format_tag(w) for w in wg))
+            else:
+                self._add_when_row()
+            self.exclude_input.setText(", ".join(format_tag(w) for w in existing_group.get("exclude_tags", [])))
+            self.replace_input.setText(", ".join(format_tag(w) for w in existing_group.get("replace_tags", [])))
+            gate = existing_group.get("gate_check") or {}
+            if isinstance(gate, dict):
+                self.gate_yes_input.setText(gate.get("yes_prompt", ""))
+                self.gate_no_input.setText(gate.get("no_prompt", ""))
+            for opt in existing_group.get("options", []):
+                self._add_option_row("Tag name...", "CLIP prompt description...", opt.get("tag", ""), opt.get("prompt", ""))
+            if not self.option_rows:
+                self._add_option_row("Tag name...", "CLIP prompt description...")
+        else:
+            self._add_when_row()
+            self._add_option_row("e.g. golden_hour (or blank = no tag)", "e.g. a warm outdoor photo bathed in golden hour sunlight")
+            self._add_option_row("e.g. overcast (or blank = no tag)", "e.g. an outdoor photo under cool, overcast cloudy skies")
+
+        add_opt_btn = QPushButton("➕ Add Another Option")
+        add_opt_btn.clicked.connect(lambda: self._add_option_row("Tag name...", "CLIP prompt description..."))
+        layout.addWidget(add_opt_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        self.attr_adv_chk = QCheckBox("◆ Mark as Advanced Attribute (hidden & disabled when Advanced is OFF)")
+        self.attr_adv_chk.setStyleSheet("color: #f85149; font-weight: 600; font-size: 11px;")
+        if existing_group:
+            self.attr_adv_chk.setChecked(bool(existing_group.get("advanced", False)))
+        layout.addWidget(self.attr_adv_chk)
+
+        layout.addStretch()
+
+        btn_row = QHBoxLayout()
+        test_prompts_btn = QPushButton("🧪 Test Prompts")
+        test_prompts_btn.setToolTip("Test these prompts against sample images and tweak wording")
+        test_prompts_btn.clicked.connect(self._on_test_prompts)
+        btn_row.addWidget(test_prompts_btn)
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        save_btn = QPushButton("✓ Save Attribute Group")
+        save_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #238636;
+                color: #ffffff;
+                font-weight: 600;
+                padding: 6px 16px;
+                border-radius: 6px;
+                border: none;
+            }
+            QPushButton:hover { background-color: #2ea043; }
+        """)
+        save_btn.clicked.connect(self._on_save)
+        btn_row.addWidget(save_btn)
+        layout.addLayout(btn_row)
+
+    def _add_when_row(self, text: str = ""):
+        row_widget = QWidget()
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        is_first = len(self.when_rows) == 0
+        lbl = QLabel("Any of:" if is_first else "AND any of:")
+        lbl.setFixedWidth(74)
+        lbl.setStyleSheet("color: #58a6ff; font-weight: 600;" if not is_first else "color: #c9d1d9;")
+        edit = MultiTagLineEdit(self._tag_suggestions)
+        edit.setText(text)
+        edit.setPlaceholderText(
+            "Optional: e.g. outdoor, sky, landscape (blank = always run)"
+            if is_first
+            else "e.g. sunlight, clouds (at least one must also match)"
+        )
+        edit.setToolTip("Comma-separated tags (OR). Every non-empty row must have at least one match (AND).")
+        row.addWidget(lbl)
+        row.addWidget(edit, stretch=1)
+        if not is_first:
+            rm_btn = QPushButton("✕")
+            rm_btn.setFixedWidth(28)
+            rm_btn.setToolTip("Remove this AND condition")
+            rm_btn.clicked.connect(lambda: self._remove_when_row(row_widget, edit))
+            row.addWidget(rm_btn)
+        self.when_layout.addWidget(row_widget)
+        self.when_rows.append((row_widget, edit))
+
+    def _remove_when_row(self, row_widget: QWidget, edit: QLineEdit):
+        self.when_rows = [(w, e) for (w, e) in self.when_rows if w is not row_widget]
+        self.when_layout.removeWidget(row_widget)
+        row_widget.deleteLater()
+
+    def _add_option_row(self, tag_ph: str, prompt_ph: str, tag_val: str = "", prompt_val: str = ""):
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        tag_edit = QLineEdit(tag_val)
+        tag_edit.setPlaceholderText(tag_ph or "Tag name (blank = no tag)")
+        tag_edit.setToolTip("Leave blank to use this prompt only as a negative/comparison query (emits no tag if it wins)")
+        opt_comp = QCompleter(self._tag_suggestions, tag_edit)
+        opt_comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        opt_comp.setFilterMode(Qt.MatchFlag.MatchContains)
+        opt_comp.popup().setStyleSheet("""
+            QListView {
+                background-color: #161b22;
+                color: #e6edf3;
+                border: 1px solid #30363d;
+                selection-background-color: #1f6feb;
+                selection-color: #ffffff;
+                font-size: 11px;
+                padding: 2px;
+            }
+        """)
+        tag_edit.setCompleter(opt_comp)
+        prompt_edit = QLineEdit(prompt_val)
+        prompt_edit.setPlaceholderText(prompt_ph)
+        row.addWidget(tag_edit, stretch=1)
+        row.addWidget(prompt_edit, stretch=2)
+        self.options_layout.addLayout(row)
+        self.option_rows.append((tag_edit, prompt_edit))
+
+    def _on_test_prompts(self):
+        cur_opts = [
+            {"tag": te.text().strip(), "prompt": pe.text().strip()}
+            for te, pe in self.option_rows
+            if te.text().strip() or pe.text().strip()
+        ]
+        cur_gate = {
+            "yes_prompt": self.gate_yes_input.text().strip(),
+            "no_prompt": self.gate_no_input.text().strip(),
+        }
+        dlg = ClipPromptTesterDialog(self, options=cur_opts, gate_check=cur_gate, apply_mode=True)
+        if dlg.exec() and dlg.applied_options:
+            for i in reversed(range(self.options_layout.count())):
+                item = self.options_layout.takeAt(i)
+                if item.layout():
+                    while item.layout().count():
+                        w = item.layout().takeAt(0).widget()
+                        if w:
+                            w.deleteLater()
+            self.option_rows.clear()
+            for opt in dlg.applied_options:
+                self._add_option_row("Tag name (blank = no tag)", "CLIP prompt description...", opt.get("tag", ""), opt.get("prompt", ""))
+            if dlg.applied_gate:
+                self.gate_yes_input.setText(dlg.applied_gate.get("yes_prompt", ""))
+                self.gate_no_input.setText(dlg.applied_gate.get("no_prompt", ""))
+
+    def _on_save(self):
+        name = self.name_input.text().strip() or "Custom Attribute"
+        cat = self.cat_combo.currentText() or "General"
+        options = []
+        for tag_edit, prompt_edit in self.option_rows:
+            t = self.tag_library.normalize(tag_edit.text())
+            p = prompt_edit.text().strip()
+            if p:
+                options.append({"tag": t, "prompt": p})
+                if t and not self.tag_library.get_tag_category(t):
+                    self.tag_library.approve_tag(t, cat)
+        if not options or not any(o["tag"] for o in options):
+            QMessageBox.warning(self, "Incomplete", "Please enter at least one option with a tag name and prompt.")
+            return
+        or_groups = []
+        for _, edit in self.when_rows:
+            tags = [
+                self.tag_library.normalize(w)
+                for w in edit.text().split(",")
+                if w.strip()
+            ]
+            tags = [t for t in tags if t]
+            if tags:
+                or_groups.append(tags)
+        if not or_groups:
+            when_tags = []
+        elif len(or_groups) == 1:
+            when_tags = or_groups[0]
+        else:
+            when_tags = or_groups
+        exclude_tags = [
+            self.tag_library.normalize(w)
+            for w in self.exclude_input.text().split(",")
+            if w.strip()
+        ]
+        exclude_tags = [t for t in exclude_tags if t]
+        replace_tags = [
+            self.tag_library.normalize(w)
+            for w in self.replace_input.text().split(",")
+            if w.strip()
+        ]
+        replace_tags = [t for t in replace_tags if t]
+        enabled_state = self.existing_group.get("enabled", True) if self.existing_group else True
+        self.result_group = {"name": name, "enabled": enabled_state, "when_tags": when_tags, "options": options}
+        if exclude_tags:
+            self.result_group["exclude_tags"] = exclude_tags
+        if replace_tags:
+            self.result_group["replace_tags"] = replace_tags
+        gate_yes = self.gate_yes_input.text().strip()
+        gate_no = self.gate_no_input.text().strip()
+        if gate_yes:
+            self.result_group["gate_check"] = {"yes_prompt": gate_yes, "no_prompt": gate_no}
+        if self.attr_adv_chk.isChecked():
+            self.result_group["advanced"] = True
+        self.accept()
 
 
 # ── Inline Category Picker Popup ─────────────────────────────────────────────
@@ -1007,7 +2265,7 @@ class CategoryPickerPopup(QDialog):
                     font-size: 12px;
                 }
                 QPushButton:hover {
-                    background-color: #1f6feb33;
+                    background-color: rgba(31, 111, 235, 0.2);
                     color: #58a6ff;
                 }
             """)
@@ -1033,7 +2291,7 @@ class CategoryPickerPopup(QDialog):
                     font-weight: 600;
                 }
                 QPushButton:hover {
-                    background-color: #23863633;
+                    background-color: rgba(35, 134, 54, 0.2);
                     color: #3fb950;
                 }
             """)
@@ -1043,9 +2301,9 @@ class CategoryPickerPopup(QDialog):
             alias_btn = QPushButton("↔ Alias to Existing Tag...")
             alias_btn.setStyleSheet("""
                 QPushButton {
-                    background-color: #1f6feb22;
+                    background-color: rgba(31, 111, 235, 0.13);
                     color: #58a6ff;
-                    border: 1px solid #1f6feb66;
+                    border: 1px solid rgba(31, 111, 235, 0.4);
                     text-align: left;
                     padding: 6px 10px;
                     border-radius: 4px;
@@ -1094,6 +2352,44 @@ class CategoryPickerPopup(QDialog):
 
 # ── Tag Chip Widget ──────────────────────────────────────────────────────────
 
+class TagInputLineEdit(QLineEdit):
+    """Tag input box that cements tags on Tab, Enter, or comma without losing focus."""
+    tag_submitted = pyqtSignal(str)
+
+    def event(self, event):
+        if event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key == Qt.Key.Key_Tab:
+                comp = self.completer()
+                if comp and comp.popup().isVisible():
+                    cur = comp.currentCompletion()
+                    if cur and cur.lower() != self.text().strip().lower():
+                        self.setText(cur)
+                        comp.popup().hide()
+                        return True
+                self._submit()
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                comp = self.completer()
+                if comp and comp.popup().isVisible():
+                    cur = comp.currentCompletion()
+                    if cur:
+                        self.setText(cur)
+                        comp.popup().hide()
+                self._submit()
+                return True
+            if event.text() == ",":
+                self._submit()
+                return True
+        return super().event(event)
+
+    def _submit(self):
+        raw = self.text().strip().strip(",").strip()
+        if raw:
+            self.tag_submitted.emit(raw)
+        self.clear()
+
+
 class TagChip(QFrame):
     """Interactive tag chip supporting skip toggle (left click), approve, alias, and block."""
     toggled = pyqtSignal(str)
@@ -1138,7 +2434,7 @@ class TagChip(QFrame):
     }
     current_size = "default"
 
-    def __init__(self, tag: str, category_type: str, is_skipped: bool = False, display_text: str = None, source_raw_tag: str = None, is_existing_match: bool = False, is_advanced: bool = False, parent=None):
+    def __init__(self, tag: str, category_type: str, is_skipped: bool = False, display_text: str = None, source_raw_tag: str = None, is_existing_match: bool = False, is_advanced: bool = False, mismatch_reason: str = "", parent=None):
         super().__init__(parent)
         self.tag = tag
         self.source_raw_tag = source_raw_tag or tag
@@ -1146,6 +2442,7 @@ class TagChip(QFrame):
         self.is_skipped = is_skipped
         self.is_existing_match = is_existing_match
         self.is_advanced = is_advanced
+        self.mismatch_reason = mismatch_reason
         base_text = display_text or format_tag(tag)
         self.display_text = f"◆ {base_text}" if (is_advanced and not is_skipped) else base_text
         self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -1246,19 +2543,42 @@ class TagChip(QFrame):
                     font-size: {fsize}px;
                 }}
             """)
+        elif getattr(self, "mismatch_reason", ""):
+            self.setToolTip(
+                f"Mismatch: '{format_tag(self.tag)}' — {self.mismatch_reason}.\n"
+                f"• Left-click: grey out / remove when saving\n"
+                f"• Right-click: options (alias, block, change category)"
+            )
+            self.setStyleSheet(f"""
+                TagChip {{
+                    background-color: rgba(45, 212, 191, 0.14);
+                    border: 1px solid #2dd4bf;
+                    border-radius: 5px;
+                }}
+                TagChip:hover {{
+                    border-color: #5eead4;
+                    background-color: rgba(45, 212, 191, 0.24);
+                }}
+                QLabel {{
+                    background: transparent;
+                    color: #2dd4bf;
+                    font-family: Consolas;
+                    font-size: {fsize}px;
+                }}
+            """)
         elif getattr(self, "is_advanced", False):
             match_note = " (already exists on this image)" if getattr(self, "is_existing_match", False) else ""
             self.setToolTip(f"◆ Advanced tag{match_note}: '{format_tag(self.tag)}'.\n• Left-click: grey out / skip\n• Right-click: options (alias, block, change category, unmark advanced)")
-            border_color = "#38bdf8" if getattr(self, "is_existing_match", False) else "#f85149"
+            border_color = "#58a6ff" if getattr(self, "is_existing_match", False) else "#f85149"
             self.setStyleSheet(f"""
                 TagChip {{
-                    background-color: #da363322;
+                    background-color: rgba(248, 81, 73, 0.15);
                     border: 1px solid {border_color};
                     border-radius: 5px;
                 }}
                 TagChip:hover {{
                     border-color: #ff7b72;
-                    background-color: #da363333;
+                    background-color: rgba(248, 81, 73, 0.25);
                 }}
                 QLabel {{
                     background: transparent;
@@ -1267,21 +2587,42 @@ class TagChip(QFrame):
                     font-size: {fsize}px;
                 }}
             """)
+        elif self.category_type == "translated":
+            match_note = " (already exists on this image)" if getattr(self, "is_existing_match", False) else ""
+            self.setToolTip(f"Translated tag{match_note}: '{self.display_text}'.\n• Left-click: grey out / skip\n• Right-click: options (alias, block, change category)")
+            border_color = "#58a6ff" if getattr(self, "is_existing_match", False) else "#a371f7"
+            self.setStyleSheet(f"""
+                TagChip {{
+                    background-color: rgba(163, 113, 247, 0.15);
+                    border: 1px solid {border_color};
+                    border-radius: 5px;
+                }}
+                TagChip:hover {{
+                    border-color: #bc8cff;
+                    background-color: rgba(163, 113, 247, 0.25);
+                }}
+                QLabel {{
+                    background: transparent;
+                    color: #bc8cff;
+                    font-family: Consolas;
+                    font-size: {fsize}px;
+                }}
+            """)
         elif getattr(self, "is_existing_match", False):
             self.setToolTip(f"Existing match: '{format_tag(self.tag)}' already exists on this image.\n• Left-click: grey out / skip (will remove from file when saved)\n• Right-click: options (alias, block, change category)")
             self.setStyleSheet(f"""
                 TagChip {{
-                    background-color: #38bdf818;
-                    border: 1px solid #38bdf8;
+                    background-color: rgba(56, 139, 253, 0.14);
+                    border: 1px solid #58a6ff;
                     border-radius: 5px;
                 }}
                 TagChip:hover {{
-                    border-color: #7dd3fc;
-                    background-color: #38bdf830;
+                    border-color: #79c0ff;
+                    background-color: rgba(56, 139, 253, 0.24);
                 }}
                 QLabel {{
                     background: transparent;
-                    color: #38bdf8;
+                    color: #58a6ff;
                     font-family: Consolas;
                     font-size: {fsize}px;
                     font-weight: 600;
@@ -1291,17 +2632,17 @@ class TagChip(QFrame):
             self.setToolTip(f"Existing tag on image: '{format_tag(self.tag)}'.\n• Left-click: grey out / remove when saving\n• Right-click: options (alias, block, change category)")
             self.setStyleSheet(f"""
                 TagChip {{
-                    background-color: #38bdf818;
-                    border: 1px solid #38bdf888;
+                    background-color: rgba(56, 139, 253, 0.14);
+                    border: 1px solid rgba(88, 166, 255, 0.55);
                     border-radius: 5px;
                 }}
                 TagChip:hover {{
-                    border-color: #38bdf8;
-                    background-color: #38bdf828;
+                    border-color: #58a6ff;
+                    background-color: rgba(56, 139, 253, 0.24);
                 }}
                 QLabel {{
                     background: transparent;
-                    color: #38bdf8;
+                    color: #58a6ff;
                     font-family: Consolas;
                     font-size: {fsize}px;
                 }}
@@ -1310,9 +2651,13 @@ class TagChip(QFrame):
             self.setToolTip(f"Approved tag: '{format_tag(self.tag)}'.\n• Left-click: grey out / skip\n• Right-click: options (alias, block, change category)")
             self.setStyleSheet(f"""
                 TagChip {{
-                    background-color: #23863622;
+                    background-color: rgba(46, 160, 67, 0.16);
                     border: 1px solid #2ea043;
                     border-radius: 5px;
+                }}
+                TagChip:hover {{
+                    border-color: #3fb950;
+                    background-color: rgba(46, 160, 67, 0.26);
                 }}
                 QLabel {{
                     background: transparent;
@@ -1325,28 +2670,17 @@ class TagChip(QFrame):
             self.setToolTip(f"Pending tag: '{format_tag(self.tag)}'.\n• Left-click: grey out / skip\n• Right-click: options (alias, block, change category)\n• Quick actions: ✓ approve, ↔ alias, ✕ block")
             self.setStyleSheet(f"""
                 TagChip {{
-                    background-color: #d2992222;
+                    background-color: rgba(210, 153, 34, 0.15);
                     border: 1px solid #d29922;
                     border-radius: 5px;
+                }}
+                TagChip:hover {{
+                    border-color: #f0883e;
+                    background-color: rgba(210, 153, 34, 0.25);
                 }}
                 QLabel {{
                     background: transparent;
                     color: #f0883e;
-                    font-family: Consolas;
-                    font-size: {fsize}px;
-                }}
-            """)
-        elif self.category_type == "translated":
-            self.setToolTip(f"Translated tag: '{self.display_text}'.\n• Left-click: grey out / skip\n• Right-click: options (alias, block, change category)")
-            self.setStyleSheet(f"""
-                TagChip {{
-                    background-color: #1f6feb22;
-                    border: 1px solid #388bfd;
-                    border-radius: 5px;
-                }}
-                QLabel {{
-                    background: transparent;
-                    color: #58a6ff;
                     font-family: Consolas;
                     font-size: {fsize}px;
                 }}
@@ -1512,7 +2846,7 @@ class RemovableAliasChip(QFrame):
         layout.setSpacing(4)
         self.setStyleSheet("""
             RemovableAliasChip {
-                background-color: #1f6feb22;
+                background-color: rgba(31, 111, 235, 0.13);
                 border: 1px solid #388bfd;
                 border-radius: 4px;
             }
@@ -1749,6 +3083,32 @@ class AddTagDialog(QDialog):
             else:
                 self.category_combo.setCurrentIndex(0)
 
+    def _on_test_prompts(self):
+        cur_opts = [
+            {"tag": te.text().strip(), "prompt": pe.text().strip()}
+            for te, pe in self.option_rows
+            if te.text().strip() or pe.text().strip()
+        ]
+        cur_gate = {
+            "yes_prompt": self.gate_yes_input.text().strip(),
+            "no_prompt": self.gate_no_input.text().strip(),
+        }
+        dlg = ClipPromptTesterDialog(self, options=cur_opts, gate_check=cur_gate, apply_mode=True)
+        if dlg.exec() and dlg.applied_options:
+            for i in reversed(range(self.options_layout.count())):
+                item = self.options_layout.takeAt(i)
+                if item.layout():
+                    while item.layout().count():
+                        w = item.layout().takeAt(0).widget()
+                        if w:
+                            w.deleteLater()
+            self.option_rows.clear()
+            for opt in dlg.applied_options:
+                self._add_option_row("Tag name (blank = no tag)", "CLIP prompt description...", opt.get("tag", ""), opt.get("prompt", ""))
+            if dlg.applied_gate:
+                self.gate_yes_input.setText(dlg.applied_gate.get("yes_prompt", ""))
+                self.gate_no_input.setText(dlg.applied_gate.get("no_prompt", ""))
+
     def _on_save(self):
         raw_tag = self.tag_input.text().strip()
         if not raw_tag:
@@ -1819,6 +3179,16 @@ class LibraryManagerWidget(QWidget):
         self._init_blocked_tab()
         self.tab_widget.addTab(self.tab_blocked, "✕ Blocked / Disabled Tags")
 
+        # TAB 3: Tag Rules (Implications & Multi-Tag Combos)
+        self.tab_rules = QWidget()
+        self._init_rules_tab()
+        self.tab_widget.addTab(self.tab_rules, "🔗 Tag Rules")
+
+        # TAB 4: Custom Attributes (CLIP)
+        self.tab_attributes = QWidget()
+        self._init_attributes_tab()
+        self.tab_widget.addTab(self.tab_attributes, "🎯 Custom Attributes (CLIP)")
+
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
 
         # Initial data load
@@ -1829,11 +3199,23 @@ class LibraryManagerWidget(QWidget):
         self._refresh_columns()
         self._refresh_blocked_list()
 
+    def focus_tag(self, tag_name: str):
+        """Switch to Approved Tags & Aliases tab and filter by tag_name."""
+        self.tab_widget.setCurrentIndex(0)
+        self.search_input.setText(format_tag(tag_name))
+        self.search_input.setFocus()
+        self._refresh_rules_list()
+        self._refresh_attributes_list()
+
     def _on_tab_changed(self, index: int):
         if index == 0:
             self._refresh_columns()
-        else:
+        elif index == 1:
             self._refresh_blocked_list()
+        elif index == 2:
+            self._refresh_rules_list()
+        else:
+            self._refresh_attributes_list()
 
     # ── TAB 1: Approved & Aliases Setup ──────────────────────────────────────
 
@@ -1873,6 +3255,12 @@ class LibraryManagerWidget(QWidget):
         self.clear_search_btn.clicked.connect(self._clear_search)
         top_bar.addWidget(self.clear_search_btn)
 
+        self.reload_lib_btn = QPushButton("🔄 Reload")
+        self.reload_lib_btn.setToolTip("Reload tag libraries, rules, and custom attributes from disk")
+        self.reload_lib_btn.setFixedHeight(30)
+        self.reload_lib_btn.clicked.connect(self._on_reload_library)
+        top_bar.addWidget(self.reload_lib_btn)
+
         self.selected_label = QLabel("No tag selected")
         self.selected_label.setStyleSheet("color: #8b949e; font-style: italic;")
         top_bar.addWidget(self.selected_label)
@@ -1883,7 +3271,7 @@ class LibraryManagerWidget(QWidget):
         self.add_category_btn.setToolTip("Create a new category in the approved library")
         self.add_category_btn.setStyleSheet("""
             QPushButton {
-                background-color: #1f6feb22;
+                background-color: rgba(31, 111, 235, 0.13);
                 color: #58a6ff;
                 border: 1px solid #388bfd;
                 border-radius: 6px;
@@ -1923,7 +3311,7 @@ class LibraryManagerWidget(QWidget):
 
         self.adv_btn = QPushButton("◆ Advanced")
         self.adv_btn.setEnabled(False)
-        self.adv_btn.setStyleSheet("QPushButton { color: #f85149; border-color: #f8514955; } QPushButton:hover { border-color: #f85149; background-color: #da363322; }")
+        self.adv_btn.setStyleSheet("QPushButton { color: #f85149; border-color: rgba(248, 81, 73, 0.33); } QPushButton:hover { border-color: #f85149; background-color: rgba(218, 54, 51, 0.13); }")
         self.adv_btn.setToolTip("Mark or unmark the selected tag as an Advanced Tag")
         self.adv_btn.clicked.connect(self._on_toggle_advanced_tag)
         top_bar.addWidget(self.adv_btn)
@@ -1991,7 +3379,7 @@ class LibraryManagerWidget(QWidget):
         self.add_alias_btn.setEnabled(False)
         self.add_alias_btn.setStyleSheet("""
             QPushButton {
-                background-color: #23863622;
+                background-color: rgba(35, 134, 54, 0.13);
                 color: #3fb950;
                 border: 1px solid #2ea043;
                 border-radius: 6px;
@@ -2015,7 +3403,7 @@ class LibraryManagerWidget(QWidget):
         self.link_existing_btn.setEnabled(False)
         self.link_existing_btn.setStyleSheet("""
             QPushButton {
-                background-color: #1f6feb22;
+                background-color: rgba(31, 111, 235, 0.13);
                 color: #58a6ff;
                 border: 1px solid #388bfd;
                 border-radius: 6px;
@@ -2039,7 +3427,7 @@ class LibraryManagerWidget(QWidget):
         self.use_as_alias_btn.setEnabled(False)
         self.use_as_alias_btn.setStyleSheet("""
             QPushButton {
-                background-color: #8957e522;
+                background-color: rgba(137, 87, 229, 0.13);
                 color: #d2a8ff;
                 border: 1px solid #8957e5;
                 border-radius: 6px;
@@ -2062,6 +3450,13 @@ class LibraryManagerWidget(QWidget):
         alias_vlayout.addLayout(alias_ctrl_layout)
         tab_layout.addWidget(self.alias_panel)
 
+    def _on_reload_library(self):
+        self.library._approved_index = None
+        self.library._alias_index = None
+        self.library._load_all()
+        self.refresh()
+        self.library_updated.emit()
+
     def _refresh_columns(self):
         # Clear existing column widgets
         while self.columns_layout.count():
@@ -2071,7 +3466,7 @@ class LibraryManagerWidget(QWidget):
                 widget.deleteLater()
 
         categories = sorted(self.library.approved.keys())
-        search_query = self.search_input.text().strip().lower()
+        search_query = self.search_input.text().strip().lower().replace("_", " ")
 
         for category in categories:
             col_frame = QFrame()
@@ -2096,7 +3491,7 @@ class LibraryManagerWidget(QWidget):
             matching_tags = [
                 t for t in sorted(tags_dict.keys())
                 if (self.show_advanced or not self.library.is_advanced(t))
-                and (not search_query or search_query in t.lower())
+                and (not search_query or search_query in t.lower().replace("_", " "))
             ]
 
             header_layout = QHBoxLayout()
@@ -2123,7 +3518,7 @@ class LibraryManagerWidget(QWidget):
                     padding: 0;
                 }
                 QPushButton:hover {
-                    background-color: #1f6feb33;
+                    background-color: rgba(31, 111, 235, 0.2);
                     border-color: #58a6ff;
                 }
             """)
@@ -2143,7 +3538,7 @@ class LibraryManagerWidget(QWidget):
                     padding: 0;
                 }
                 QPushButton:hover {
-                    background-color: #da363333;
+                    background-color: rgba(218, 54, 51, 0.2);
                     color: #f85149;
                     border-color: #da3633;
                 }
@@ -2227,6 +3622,7 @@ class LibraryManagerWidget(QWidget):
 
         make_alias_act = menu.addAction("🔗 Make Alias of Another Tag")
         add_alias_act = menu.addAction("➕ Add Alias to This Tag")
+        add_rule_act = menu.addAction("⚡ Add Tag Rule (When This Tag...)")
         move_act = menu.addAction("⇄ Move Category")
         is_adv = self.library.is_advanced(self.selected_tag)
         adv_act = menu.addAction("◇ Unmark Advanced" if is_adv else "◆ Mark as Advanced")
@@ -2242,6 +3638,8 @@ class LibraryManagerWidget(QWidget):
             self._on_make_alias_tag()
         elif action == add_alias_act:
             self._on_add_alias()
+        elif action == add_rule_act:
+            self._on_add_rule_from_tag()
         elif action == move_act:
             self._on_move_tag()
         elif action == adv_act:
@@ -2250,6 +3648,17 @@ class LibraryManagerWidget(QWidget):
             self._on_block_tag()
         elif action == remove_act:
             self._on_remove_tag()
+
+    def _on_add_rule_from_tag(self):
+        """Open TagRuleDialog pre-populated with the currently selected library tag."""
+        if not self.selected_tag:
+            return
+        dlg = TagRuleDialog(self, self.library, initial_when_tag=self.selected_tag)
+        if dlg.exec() and dlg.result_when and dlg.result_add:
+            self.library.add_rule(dlg.result_when, dlg.result_add, advanced=dlg.result_advanced)
+            self._refresh_rules_list()
+            self._refresh_columns()
+            self.library_updated.emit()
 
     def _on_make_alias_tag(self):
         """Convert the selected approved tag into an alias of another approved tag."""
@@ -2266,9 +3675,14 @@ class LibraryManagerWidget(QWidget):
             target = dialog.result_parent_tag
             if self.library.normalize(target) == self.library.normalize(self.selected_tag):
                 return
+            old_tag = self.selected_tag
+            if dialog.keep_original:
+                self.library.add_rule([old_tag], [target])
+                self._refresh_rules_list()
+                self.library_updated.emit()
+                return
             # Preserve any existing aliases on the tag being converted
             existing_aliases = list(self.library.approved.get(self.selected_category, {}).get(self.selected_tag, []))
-            old_tag = self.selected_tag
             self.library.remove_approved(old_tag)
             self.library.add_alias(target, old_tag)
             for al in existing_aliases:
@@ -2281,6 +3695,8 @@ class LibraryManagerWidget(QWidget):
     def set_advanced_visible(self, enabled: bool):
         self.show_advanced = enabled
         self._refresh_columns()
+        self._refresh_rules_list()
+        self._refresh_attributes_list()
 
     def _on_toggle_advanced_tag(self):
         if not self.selected_tag:
@@ -2427,7 +3843,8 @@ class LibraryManagerWidget(QWidget):
             tag_library=self.library,
             title=f"Select tag to use as Alias under '{formatted}'",
             prompt=prompt_text,
-            exclude_tags=[current_tag]
+            exclude_tags=[current_tag],
+            allow_create_new=False
         )
         if dialog.exec() and dialog.result_parent_tag:
             chosen_tag = dialog.result_parent_tag
@@ -2543,6 +3960,382 @@ class LibraryManagerWidget(QWidget):
         self._refresh_columns()
         self._refresh_blocked_list()
         self.library_updated.emit()
+
+    def _init_rules_tab(self):
+        layout = QVBoxLayout(self.tab_rules)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+
+        info_lbl = QLabel(
+            "Define <b>Tag Rules</b>: when all condition tags are detected, the target tag(s) are also added while keeping the originals."
+        )
+        info_lbl.setStyleSheet("color: #8b949e; font-size: 12px;")
+        info_lbl.setWordWrap(True)
+        top_row.addWidget(info_lbl, stretch=1)
+
+        add_rule_btn = QPushButton("➕ Add Rule")
+        add_rule_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #238636;
+                color: #ffffff;
+                font-weight: 600;
+                padding: 6px 14px;
+                border-radius: 6px;
+                border: none;
+            }
+            QPushButton:hover { background-color: #2ea043; }
+        """)
+        add_rule_btn.clicked.connect(self._on_add_rule_clicked)
+        top_row.addWidget(add_rule_btn)
+
+        layout.addLayout(top_row)
+
+        self.rules_search = QLineEdit()
+        self.rules_search.setPlaceholderText("🔍 Filter rules...")
+        self.rules_search.setClearButtonEnabled(True)
+        self.rules_search.textChanged.connect(self._refresh_rules_list)
+        layout.addWidget(self.rules_search)
+
+        self.rules_list = QListWidget()
+        self.rules_list.setStyleSheet("""
+            QListWidget {
+                background-color: #0d1117;
+                border: 1px solid #30363d;
+                border-radius: 6px;
+                padding: 4px;
+            }
+            QListWidget::item {
+                background-color: #161b22;
+                border: 1px solid #21262d;
+                border-radius: 6px;
+                padding: 8px 12px;
+                margin: 3px 0px;
+                color: #e6edf3;
+                font-family: Consolas;
+                font-size: 12px;
+            }
+            QListWidget::item:selected {
+                background-color: rgba(31, 111, 235, 0.2);
+                border-color: #58a6ff;
+            }
+        """)
+        self.rules_list.itemDoubleClicked.connect(lambda _: self._on_edit_rule_clicked())
+        layout.addWidget(self.rules_list, stretch=1)
+
+        bottom_row = QHBoxLayout()
+        bottom_row.addStretch()
+        edit_rule_btn = QPushButton("✏️ Edit Selected Rule")
+        edit_rule_btn.clicked.connect(self._on_edit_rule_clicked)
+        bottom_row.addWidget(edit_rule_btn)
+        adv_rule_btn = QPushButton("◆ Toggle Advanced")
+        adv_rule_btn.clicked.connect(self._on_toggle_rule_advanced)
+        bottom_row.addWidget(adv_rule_btn)
+        del_btn = QPushButton("🗑 Delete Selected Rule")
+        del_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #21262d;
+                color: #f85149;
+                border: 1px solid #da3633;
+                border-radius: 6px;
+                padding: 6px 14px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background-color: rgba(218, 54, 51, 0.2); }
+        """)
+        del_btn.clicked.connect(self._on_delete_rule_clicked)
+        bottom_row.addWidget(del_btn)
+        layout.addLayout(bottom_row)
+
+    def _refresh_rules_list(self):
+        if not hasattr(self, "rules_list"):
+            return
+        self.rules_list.clear()
+        q = self.rules_search.text().strip().lower() if hasattr(self, "rules_search") else ""
+        for idx, rule in enumerate(self.library.get_rules()):
+            is_adv = bool(rule.get("advanced", False))
+            if not self.show_advanced and is_adv:
+                continue
+            when_str = " + ".join(format_tag(t) for t in rule.get("when", []))
+            add_str = ", ".join(format_tag(t) for t in rule.get("add", []))
+            prefix = "◆ " if is_adv else ""
+            display = f"{prefix}IF  {when_str}   →   ALSO ADD  {add_str}"
+            if q and q not in display.lower():
+                continue
+            item = QListWidgetItem(display)
+            item.setData(Qt.ItemDataRole.UserRole, idx)
+            self.rules_list.addItem(item)
+
+    def _on_add_rule_clicked(self):
+        dlg = TagRuleDialog(self, self.library)
+        if dlg.exec() and dlg.result_when and dlg.result_add:
+            self.library.add_rule(dlg.result_when, dlg.result_add, advanced=dlg.result_advanced)
+            self._refresh_rules_list()
+            self._refresh_columns()
+            self.library_updated.emit()
+
+    def _on_edit_rule_clicked(self):
+        item = self.rules_list.currentItem()
+        if not item:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        rules = self.library.get_rules()
+        if not (0 <= idx < len(rules)):
+            return
+        dlg = TagRuleDialog(self, self.library, existing_rule=rules[idx])
+        if dlg.exec() and dlg.result_when and dlg.result_add:
+            self.library.update_rule(idx, dlg.result_when, dlg.result_add, advanced=dlg.result_advanced)
+            self._refresh_rules_list()
+            self._refresh_columns()
+            self.library_updated.emit()
+
+    def _on_toggle_rule_advanced(self):
+        item = self.rules_list.currentItem()
+        if not item:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        self.library.toggle_rule_advanced(idx)
+        self._refresh_rules_list()
+        self.library_updated.emit()
+
+    def _on_delete_rule_clicked(self):
+        item = self.rules_list.currentItem()
+        if not item:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        self.library.remove_rule(idx)
+        self._refresh_rules_list()
+        self.library_updated.emit()
+
+    def _init_attributes_tab(self):
+        self.custom_attrs_data = load_custom_attributes()
+        layout = QVBoxLayout(self.tab_attributes)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
+
+        self.attr_enabled_chk = QCheckBox("Enable Custom Attributes (CLIP)")
+        self.attr_enabled_chk.setChecked(self.custom_attrs_data.get("enabled", True))
+        self.attr_enabled_chk.setStyleSheet("font-weight: 600; color: #58a6ff;")
+        self.attr_enabled_chk.toggled.connect(self._on_attr_settings_changed)
+        top_row.addWidget(self.attr_enabled_chk)
+
+        top_row.addWidget(QLabel("Min Confidence:"))
+        self.attr_thresh_combo = QComboBox()
+        for val in (0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90):
+            self.attr_thresh_combo.addItem(f"{int(val * 100)}%", val)
+        cur_t = round(float(self.custom_attrs_data.get("threshold", 0.65)), 2)
+        t_idx = self.attr_thresh_combo.findData(cur_t)
+        self.attr_thresh_combo.setCurrentIndex(t_idx if t_idx >= 0 else 3)
+        self.attr_thresh_combo.currentIndexChanged.connect(self._on_attr_settings_changed)
+        top_row.addWidget(self.attr_thresh_combo)
+
+        top_row.addStretch()
+
+        test_clip_btn = QPushButton("🧪 Test CLIP Prompts")
+        test_clip_btn.setToolTip("Open interactive CLIP Prompt Tester on sample images")
+        test_clip_btn.clicked.connect(self._on_open_clip_tester)
+        top_row.addWidget(test_clip_btn)
+
+        add_grp_btn = QPushButton("➕ Add Attribute Group")
+        add_grp_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #238636;
+                color: #ffffff;
+                font-weight: 600;
+                padding: 6px 14px;
+                border-radius: 6px;
+                border: none;
+            }
+            QPushButton:hover { background-color: #2ea043; }
+        """)
+        add_grp_btn.clicked.connect(self._on_add_attr_group)
+        top_row.addWidget(add_grp_btn)
+        layout.addLayout(top_row)
+
+        info_lbl = QLabel(
+            "Uses lightweight ONNX CLIP (<i>Xenova/clip-vit-base-patch32</i>, ~150MB) to detect real-photo attributes "
+            "like <b>tight_clothes</b> vs <b>loose_clothes</b> that WD v3 misses."
+        )
+        info_lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
+        info_lbl.setWordWrap(True)
+        layout.addWidget(info_lbl)
+
+        self.attrs_list = QListWidget()
+        self.attrs_list.setStyleSheet("""
+            QListWidget {
+                background-color: #0d1117;
+                border: 1px solid #30363d;
+                border-radius: 6px;
+                padding: 4px;
+            }
+            QListWidget::item {
+                background-color: #161b22;
+                border: 1px solid #21262d;
+                border-radius: 6px;
+                padding: 8px 12px;
+                margin: 3px 0px;
+                color: #e6edf3;
+                font-size: 12px;
+            }
+            QListWidget::item:selected {
+                background-color: rgba(31, 111, 235, 0.2);
+                border-color: #58a6ff;
+            }
+        """)
+        self.attrs_list.itemDoubleClicked.connect(lambda _: self._on_edit_attr_group())
+        layout.addWidget(self.attrs_list, stretch=1)
+
+        bottom_row = QHBoxLayout()
+        bottom_row.addStretch()
+        edit_grp_btn = QPushButton("✏️ Edit Selected Group")
+        edit_grp_btn.clicked.connect(self._on_edit_attr_group)
+        bottom_row.addWidget(edit_grp_btn)
+
+        toggle_grp_btn = QPushButton("⏯ Toggle Selected On/Off")
+        toggle_grp_btn.clicked.connect(self._on_toggle_attr_group)
+        bottom_row.addWidget(toggle_grp_btn)
+
+        adv_grp_btn = QPushButton("◆ Toggle Advanced")
+        adv_grp_btn.clicked.connect(self._on_toggle_attr_advanced)
+        bottom_row.addWidget(adv_grp_btn)
+
+        del_grp_btn = QPushButton("🗑 Delete Selected Group")
+        del_grp_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #21262d;
+                color: #f85149;
+                border: 1px solid #da3633;
+                border-radius: 6px;
+                padding: 6px 14px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background-color: rgba(218, 54, 51, 0.2); }
+        """)
+        del_grp_btn.clicked.connect(self._on_delete_attr_group)
+        bottom_row.addWidget(del_grp_btn)
+        layout.addLayout(bottom_row)
+
+    def _refresh_attributes_list(self):
+        if not hasattr(self, "attrs_list"):
+            return
+        self.custom_attrs_data = load_custom_attributes()
+        self.attrs_list.clear()
+        for idx, grp in enumerate(self.custom_attrs_data.get("groups", [])):
+            is_adv = bool(grp.get("advanced", False))
+            if not self.show_advanced and is_adv:
+                continue
+            status = "✓ ON" if grp.get("enabled", True) else "○ OFF"
+            raw_when = grp.get("when_tags", [])
+            if raw_when and all(isinstance(x, str) for x in raw_when):
+                when_str = f"When: {', '.join(raw_when)}"
+            elif raw_when:
+                parts = [f"({', '.join(g)})" for g in raw_when if isinstance(g, (list, tuple)) and g]
+                when_str = f"When: {' AND '.join(parts)}" if parts else "Always"
+            else:
+                when_str = "Always"
+            exclude_list = grp.get("exclude_tags", [])
+            if exclude_list:
+                when_str += f"  |  NOR: {', '.join(exclude_list)}"
+            replace_list = grp.get("replace_tags", [])
+            if replace_list:
+                when_str += f"  |  Replace: {', '.join(replace_list)}"
+            if isinstance(grp.get("gate_check"), dict) and (grp["gate_check"].get("yes_prompt") or "").strip():
+                when_str += "  |  Gate"
+            opts = "  vs  ".join(f"{o.get('tag') or '(no tag)'} (\"{o['prompt']}\")" for o in grp.get("options", []))
+            prefix = "◆ " if is_adv else ""
+            item = QListWidgetItem(f"{prefix}{grp.get('name', 'Group')}  [{status}]  [{when_str}]:   {opts}")
+            item.setData(Qt.ItemDataRole.UserRole, idx)
+            self.attrs_list.addItem(item)
+
+    def _on_open_clip_tester(self):
+        opts = None
+        gate = None
+        item = self.attrs_list.currentItem()
+        if item:
+            idx = item.data(Qt.ItemDataRole.UserRole)
+            groups = self.custom_attrs_data.get("groups", [])
+            if 0 <= idx < len(groups):
+                opts = groups[idx].get("options", [])
+                gate = groups[idx].get("gate_check")
+        thresh = float(self.attr_thresh_combo.currentData() or 0.65)
+        dlg = ClipPromptTesterDialog(self, options=opts, gate_check=gate, threshold=thresh, apply_mode=False)
+        dlg.exec()
+
+    def _on_attr_settings_changed(self):
+        self.custom_attrs_data["enabled"] = self.attr_enabled_chk.isChecked()
+        self.custom_attrs_data["threshold"] = float(self.attr_thresh_combo.currentData() or 0.65)
+        save_custom_attributes(self.custom_attrs_data)
+        self.library_updated.emit()
+
+    def _on_add_attr_group(self):
+        dlg = AttributeGroupDialog(self, self.library)
+        if dlg.exec() and dlg.result_group:
+            self.custom_attrs_data.setdefault("groups", []).append(dlg.result_group)
+            save_custom_attributes(self.custom_attrs_data)
+            self._refresh_attributes_list()
+            self._refresh_columns()
+            self.library_updated.emit()
+
+    def _on_edit_attr_group(self):
+        item = self.attrs_list.currentItem()
+        if not item:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        groups = self.custom_attrs_data.get("groups", [])
+        if not (0 <= idx < len(groups)):
+            return
+        dlg = AttributeGroupDialog(self, self.library, existing_group=groups[idx])
+        if dlg.exec() and dlg.result_group:
+            groups[idx] = dlg.result_group
+            save_custom_attributes(self.custom_attrs_data)
+            self._refresh_attributes_list()
+            self._refresh_columns()
+            self.library_updated.emit()
+
+    def _on_toggle_attr_group(self):
+        item = self.attrs_list.currentItem()
+        if not item:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        groups = self.custom_attrs_data.get("groups", [])
+        if 0 <= idx < len(groups):
+            groups[idx]["enabled"] = not groups[idx].get("enabled", True)
+            save_custom_attributes(self.custom_attrs_data)
+            self._refresh_attributes_list()
+            self.library_updated.emit()
+
+    def _on_toggle_attr_advanced(self):
+        item = self.attrs_list.currentItem()
+        if not item:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        groups = self.custom_attrs_data.get("groups", [])
+        if 0 <= idx < len(groups):
+            new_state = not bool(groups[idx].get("advanced", False))
+            if new_state:
+                groups[idx]["advanced"] = True
+            else:
+                groups[idx].pop("advanced", None)
+            save_custom_attributes(self.custom_attrs_data)
+            self._refresh_attributes_list()
+            self.library_updated.emit()
+
+    def _on_delete_attr_group(self):
+        item = self.attrs_list.currentItem()
+        if not item:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        groups = self.custom_attrs_data.get("groups", [])
+        if 0 <= idx < len(groups):
+            groups.pop(idx)
+            save_custom_attributes(self.custom_attrs_data)
+            self._refresh_attributes_list()
+            self.library_updated.emit()
 
     def _on_remove_tag(self):
         if not self.selected_tag:
@@ -2723,7 +4516,7 @@ class LibraryManagerWidget(QWidget):
         add_block_btn = QPushButton("+ Block Tag")
         add_block_btn.setStyleSheet("""
             QPushButton {
-                background-color: #da363322;
+                background-color: rgba(218, 54, 51, 0.13);
                 color: #f85149;
                 border: 1px solid #da3633;
                 border-radius: 6px;
@@ -2742,7 +4535,7 @@ class LibraryManagerWidget(QWidget):
         self.unblock_btn.setEnabled(False)
         self.unblock_btn.setStyleSheet("""
             QPushButton {
-                background-color: #23863622;
+                background-color: rgba(35, 134, 54, 0.13);
                 color: #3fb950;
                 border: 1px solid #2ea043;
                 border-radius: 6px;
@@ -2793,7 +4586,7 @@ class LibraryManagerWidget(QWidget):
                 border-color: #da3633;
             }
             QListWidget::item:selected {
-                background-color: #da363333;
+                background-color: rgba(218, 54, 51, 0.2);
                 border-color: #f85149;
                 color: #ffffff;
             }
@@ -2809,10 +4602,10 @@ class LibraryManagerWidget(QWidget):
     def _refresh_blocked_list(self):
         """Populate blocked tags list according to search filter."""
         self.blocked_list.clear()
-        query = self.blocked_search_input.text().strip().lower()
+        query = self.blocked_search_input.text().strip().lower().replace("_", " ")
 
         all_blocked = sorted(list(self.library.blocked))
-        matching = [t for t in all_blocked if not query or query in t.lower()]
+        matching = [t for t in all_blocked if not query or query in t.lower().replace("_", " ")]
 
         for tag in matching:
             item = QListWidgetItem(f"✕  {format_tag(tag)}")
@@ -2884,12 +4677,16 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.results = {}
         self.processed_tags = {}
         self.edited_tags = {}
+        self.manual_tags = {}
         self.skipped_tags = {}
         self.existing_tags = {}
         self.thumbnail_cache = {}
         self.selected_path = None
         self.is_processing = False
-        self.show_translated_in_categories = self.config.get("show_translated_in_categories", True)
+        if "translated_display_mode" in self.config:
+            self.translated_display_mode = self.config.get("translated_display_mode", "in_categories")
+        else:
+            self.translated_display_mode = "in_categories" if self.config.get("show_translated_in_categories", True) else "below"
         self.advanced_tags_enabled = self.config.get("advanced_tags_enabled", True)
         self.always_replace_on_drop = self.config.get("always_replace_on_drop", False)
         self.analyze_on_load = self.config.get("analyze_on_load", False)
@@ -2909,6 +4706,8 @@ class AutoPhotoTaggerApp(QMainWindow):
             use_gpu=True,
         )
         self.tag_library = TagLibrary()
+        self.clip_engine = ClipAttributeEngine()
+        self.custom_attributes = load_custom_attributes()
 
         exif_path = self.config.get("exiftool_path")
         try:
@@ -2933,7 +4732,7 @@ class AutoPhotoTaggerApp(QMainWindow):
             "thumbnail_size": 60,
             "show_thumbnails": True,
             "preview_orientation": "vertical",
-            "show_translated_in_categories": True,
+            "translated_display_mode": "in_categories",
             "advanced_tags_enabled": True,
             "always_replace_on_drop": False,
             "analyze_on_load": False,
@@ -2986,73 +4785,12 @@ class AutoPhotoTaggerApp(QMainWindow):
         logo_label.setStyleSheet("font-size: 15px; color: #58a6ff;")
         logo_layout.addWidget(logo_label)
 
-        build_badge = QLabel(APP_BUILD_STRING)
-        build_badge.setStyleSheet("""
-            QLabel {
-                background-color: #21262d;
-                color: #8b949e;
-                border: 1px solid #30363d;
-                border-radius: 4px;
-                padding: 2px 7px;
-                font-family: Consolas, monospace;
-                font-size: 11px;
-                font-weight: 600;
-            }
-        """)
-        build_badge.setToolTip(f"Auto Photo Tagger {APP_BUILD_STRING}")
-        logo_layout.addWidget(build_badge)
-
         top_bar.addWidget(logo_container)
-
-        # Model Selector Dropdown
-        top_bar.addWidget(QLabel("Model:"))
-        self.model_combo = QComboBox()
-        for k, v in AVAILABLE_MODELS.items():
-            self.model_combo.addItem(v["name"], k)
-        current_idx = self.model_combo.findData(self.engine.model_key)
-        if current_idx >= 0:
-            self.model_combo.setCurrentIndex(current_idx)
-        self.model_combo.currentIndexChanged.connect(self._on_model_changed)
-        top_bar.addWidget(self.model_combo)
-
-        # Threshold Slider
-        top_bar.addWidget(QLabel("Confidence:"))
-        self.threshold_slider = QSlider(Qt.Orientation.Horizontal)
-        self.threshold_slider.setRange(10, 80)
-        self.threshold_slider.setValue(int(self.engine.general_threshold * 100))
-        self.threshold_slider.setFixedWidth(110)
-        self.threshold_slider.valueChanged.connect(self._on_threshold_changed)
-        top_bar.addWidget(self.threshold_slider)
-
-        self.threshold_label = QLabel(f"{self.engine.general_threshold:.2f}")
-        self.threshold_label.setStyleSheet("""
-            QLabel {
-                background-color: #21262d;
-                color: #58a6ff;
-                border: 1px solid #30363d;
-                border-radius: 4px;
-                padding: 2px 6px;
-                font-family: Consolas, monospace;
-                font-weight: bold;
-                font-size: 11px;
-            }
-        """)
-        self.threshold_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.threshold_label.setFixedWidth(42)
-        top_bar.addWidget(self.threshold_label)
 
         # Action Buttons
         self.folder_btn = QPushButton("📁 Select Folder")
         self.folder_btn.clicked.connect(self._select_folder)
         top_bar.addWidget(self.folder_btn)
-
-        self.analyze_btn = QPushButton("⚡ Analyze Batch")
-        self.analyze_btn.setProperty("class", "primary")
-        self.analyze_btn.setEnabled(False)
-        self.analyze_btn.clicked.connect(self._start_batch_analysis)
-        top_bar.addWidget(self.analyze_btn)
-
-        top_bar.addStretch()
 
         # Advanced Tags Global Toggle
         self.advanced_toggle_btn = QPushButton("◆ Advanced: ON" if self.advanced_tags_enabled else "◇ Advanced: OFF")
@@ -3078,7 +4816,7 @@ class AutoPhotoTaggerApp(QMainWindow):
                 color: #f85149;
             }
             QPushButton:checked {
-                background-color: #da363322;
+                background-color: rgba(218, 54, 51, 0.13);
                 color: #f85149;
                 border: 1px solid #f85149;
             }
@@ -3086,12 +4824,68 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.advanced_toggle_btn.toggled.connect(self._on_advanced_tags_toggled)
         top_bar.addWidget(self.advanced_toggle_btn)
 
-        # View Switcher (Workspace vs Library)
+        # Clear All Unmatched Tags Button
+        self.clear_all_nonmatching_btn = QPushButton("✕ Clear Unmatched")
+        self.clear_all_nonmatching_btn.setToolTip("Grey out all non-matching existing tags across every image in the list")
+        self.clear_all_nonmatching_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #21262d;
+                color: #2dd4bf;
+                border: 1px solid #30363d;
+                border-radius: 6px;
+                padding: 5px 11px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: rgba(45, 212, 191, 0.14);
+                border-color: #2dd4bf;
+            }
+            QPushButton:disabled {
+                color: #484f58;
+                border-color: #21262d;
+                background-color: transparent;
+            }
+        """)
+        self.clear_all_nonmatching_btn.clicked.connect(self._clear_non_matching_all_images)
+        top_bar.addWidget(self.clear_all_nonmatching_btn)
+
+        top_bar.addStretch()
+
+        # View Switcher (Workspace vs Library — centered & prominent)
         self.view_btn = QPushButton("📚 Tag Libraries")
+        self.view_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.view_btn.setStyleSheet("""
+            QPushButton {
+                background-color: rgba(88, 166, 255, 0.16);
+                color: #79c0ff;
+                border: 1.5px solid #58a6ff;
+                border-radius: 7px;
+                padding: 6px 20px;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            QPushButton:hover {
+                background-color: rgba(88, 166, 255, 0.28);
+                color: #ffffff;
+                border-color: #79c0ff;
+            }
+            QPushButton:pressed {
+                background-color: rgba(88, 166, 255, 0.36);
+            }
+        """)
         self.view_btn.clicked.connect(self._toggle_view)
         top_bar.addWidget(self.view_btn)
 
-        # Write Tags Button (positioned at far right of top bar)
+        top_bar.addStretch()
+
+        # Analyze & Write Tags Buttons (positioned at far right of top bar)
+        self.analyze_btn = QPushButton("⚡ Analyze Batch")
+        self.analyze_btn.setProperty("class", "primary")
+        self.analyze_btn.setEnabled(False)
+        self.analyze_btn.clicked.connect(self._start_batch_analysis)
+        top_bar.addWidget(self.analyze_btn)
+
         self.write_btn = QPushButton("💾 Write Tags to Images")
         self.write_btn.setProperty("class", "accent")
         self.write_btn.setEnabled(False)
@@ -3145,65 +4939,6 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.select_all_btn.clicked.connect(self._toggle_select_all)
         left_header.addWidget(self.select_all_btn)
 
-        self.filter_pending_btn = QPushButton("⚠️ Pending")
-        self.filter_pending_btn.setCheckable(True)
-        self.filter_pending_btn.setFixedHeight(26)
-        self.filter_pending_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #21262d;
-                color: #8b949e;
-                border: 1px solid #30363d;
-                border-radius: 4px;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 500;
-            }
-            QPushButton:hover {
-                background-color: #d2992222;
-                color: #f0883e;
-                border-color: #d29922;
-            }
-            QPushButton:checked {
-                background-color: #d2992233;
-                color: #f0883e;
-                border: 1px solid #d29922;
-                font-weight: bold;
-            }
-        """)
-        self.filter_pending_btn.setToolTip("Filter list to view only images with unapproved pending tags")
-        self.filter_pending_btn.toggled.connect(self._toggle_pending_filter)
-        left_header.addWidget(self.filter_pending_btn)
-
-        self.filter_advanced_btn = QPushButton("◆ Adv")
-        self.filter_advanced_btn.setCheckable(True)
-        self.filter_advanced_btn.setFixedHeight(26)
-        self.filter_advanced_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #21262d;
-                color: #8b949e;
-                border: 1px solid #30363d;
-                border-radius: 4px;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 500;
-            }
-            QPushButton:hover {
-                background-color: #da363322;
-                color: #f85149;
-                border-color: #f85149;
-            }
-            QPushButton:checked {
-                background-color: #da363333;
-                color: #f85149;
-                border: 1px solid #f85149;
-                font-weight: bold;
-            }
-        """)
-        self.filter_advanced_btn.setToolTip("Filter list to view only images with detected advanced tags")
-        self.filter_advanced_btn.toggled.connect(self._toggle_advanced_filter)
-        self.filter_advanced_btn.setVisible(self.advanced_tags_enabled)
-        left_header.addWidget(self.filter_advanced_btn)
-
         self.clear_btn = QPushButton("✕ Clear")
         self.clear_btn.setFixedHeight(26)
         self.clear_btn.setStyleSheet("""
@@ -3217,7 +4952,7 @@ class AutoPhotoTaggerApp(QMainWindow):
                 font-weight: 500;
             }
             QPushButton:hover {
-                background-color: #da363322;
+                background-color: rgba(218, 54, 51, 0.13);
                 color: #f85149;
                 border-color: #da3633;
             }
@@ -3227,24 +4962,234 @@ class AutoPhotoTaggerApp(QMainWindow):
 
         left_layout.addLayout(left_header)
 
-        # Row 2: View Settings (Thumbnails on/off, Thumbnail Size)
+        # Row 2: Filter buttons under image count (All, Pending, Adv, Unmatched + Clear All Unmatched)
+        filter_row_layout = QHBoxLayout()
+        filter_row_layout.setContentsMargins(0, 0, 0, 0)
+        filter_row_layout.setSpacing(6)
+
+        self.filter_all_btn = QPushButton("All")
+        self.filter_all_btn.setCheckable(True)
+        self.filter_all_btn.setChecked(True)
+        self.filter_all_btn.setFixedHeight(24)
+        self.filter_all_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #21262d;
+                color: #8b949e;
+                border: 1px solid #30363d;
+                border-radius: 4px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: #30363d;
+                color: #e6edf3;
+            }
+            QPushButton:checked {
+                background-color: rgba(31, 111, 235, 0.2);
+                color: #58a6ff;
+                border: 1px solid #388bfd;
+                font-weight: bold;
+            }
+        """)
+        self.filter_all_btn.setToolTip("Show all loaded images")
+        self.filter_all_btn.clicked.connect(self._show_all_images_filter)
+        filter_row_layout.addWidget(self.filter_all_btn)
+
+        self.filter_pending_btn = QPushButton("⚠️ Pending")
+        self.filter_pending_btn.setCheckable(True)
+        self.filter_pending_btn.setFixedHeight(24)
+        self.filter_pending_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #21262d;
+                color: #8b949e;
+                border: 1px solid #30363d;
+                border-radius: 4px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: rgba(210, 153, 34, 0.13);
+                color: #f0883e;
+                border-color: #d29922;
+            }
+            QPushButton:checked {
+                background-color: rgba(210, 153, 34, 0.2);
+                color: #f0883e;
+                border: 1px solid #d29922;
+                font-weight: bold;
+            }
+        """)
+        self.filter_pending_btn.setToolTip("Filter list to view only images with unapproved pending tags")
+        self.filter_pending_btn.toggled.connect(self._toggle_pending_filter)
+        filter_row_layout.addWidget(self.filter_pending_btn)
+
+        self.filter_advanced_btn = QPushButton("◆ Adv")
+        self.filter_advanced_btn.setCheckable(True)
+        self.filter_advanced_btn.setFixedHeight(24)
+        self.filter_advanced_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #21262d;
+                color: #8b949e;
+                border: 1px solid #30363d;
+                border-radius: 4px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: rgba(218, 54, 51, 0.13);
+                color: #f85149;
+                border-color: #f85149;
+            }
+            QPushButton:checked {
+                background-color: rgba(218, 54, 51, 0.2);
+                color: #f85149;
+                border: 1px solid #f85149;
+                font-weight: bold;
+            }
+        """)
+        self.filter_advanced_btn.setToolTip("Filter list to view only images with detected advanced tags")
+        self.filter_advanced_btn.toggled.connect(self._toggle_advanced_filter)
+        self.filter_advanced_btn.setVisible(self.advanced_tags_enabled)
+        filter_row_layout.addWidget(self.filter_advanced_btn)
+
+        self.filter_unmatched_btn = QPushButton("≠ Unmatched")
+        self.filter_unmatched_btn.setCheckable(True)
+        self.filter_unmatched_btn.setFixedHeight(24)
+        self.filter_unmatched_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #21262d;
+                color: #8b949e;
+                border: 1px solid #30363d;
+                border-radius: 4px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: rgba(45, 212, 191, 0.14);
+                color: #2dd4bf;
+                border-color: #2dd4bf;
+            }
+            QPushButton:checked {
+                background-color: rgba(45, 212, 191, 0.22);
+                color: #2dd4bf;
+                border: 1px solid #2dd4bf;
+                font-weight: bold;
+            }
+        """)
+        self.filter_unmatched_btn.setToolTip("Filter list to view only images with existing tags not in newly detected tags")
+        self.filter_unmatched_btn.toggled.connect(self._toggle_unmatched_filter)
+        filter_row_layout.addWidget(self.filter_unmatched_btn)
+
+        self.filter_existing_btn = QPushButton("🏷️ Existing")
+        self.filter_existing_btn.setCheckable(True)
+        self.filter_existing_btn.setFixedHeight(24)
+        self.filter_existing_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #21262d;
+                color: #8b949e;
+                border: 1px solid #30363d;
+                border-radius: 4px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: rgba(56, 139, 253, 0.14);
+                color: #58a6ff;
+                border-color: #388bfd;
+            }
+            QPushButton:checked {
+                background-color: rgba(56, 139, 253, 0.22);
+                color: #58a6ff;
+                border: 1px solid #58a6ff;
+                font-weight: bold;
+            }
+        """)
+        self.filter_existing_btn.setToolTip("Filter list to view only images that have existing metadata tags on file")
+        self.filter_existing_btn.toggled.connect(self._toggle_existing_filter)
+        filter_row_layout.addWidget(self.filter_existing_btn)
+
+        filter_row_layout.addStretch()
+
+        left_layout.addLayout(filter_row_layout)
+
+        # Row 2b: Checkboxes to toggle visibility of each flag badge in the file list
+        flags_row_layout = QHBoxLayout()
+        flags_row_layout.setContentsMargins(0, 0, 0, 0)
+        flags_row_layout.setSpacing(10)
+
+        flags_lbl = QLabel("Flags:")
+        flags_lbl.setStyleSheet("color: #8b949e; font-size: 11px; background: transparent;")
+        flags_row_layout.addWidget(flags_lbl)
+
+        self.show_flag_pending_chk = QCheckBox("Pending")
+        self.show_flag_pending_chk.setChecked(self.config.get("show_flag_pending", True))
+        self.show_flag_pending_chk.setStyleSheet("font-size: 11px; color: #f0883e;")
+        self.show_flag_pending_chk.setToolTip("Show/hide Pending tag badge in file list")
+        self.show_flag_pending_chk.toggled.connect(lambda c: self._on_flag_visibility_toggled("show_flag_pending", c))
+        flags_row_layout.addWidget(self.show_flag_pending_chk)
+
+        self.show_flag_adv_chk = QCheckBox("Adv")
+        self.show_flag_adv_chk.setChecked(self.config.get("show_flag_adv", True))
+        self.show_flag_adv_chk.setStyleSheet("font-size: 11px; color: #f85149;")
+        self.show_flag_adv_chk.setToolTip("Show/hide Advanced tag badge in file list")
+        self.show_flag_adv_chk.toggled.connect(lambda c: self._on_flag_visibility_toggled("show_flag_adv", c))
+        flags_row_layout.addWidget(self.show_flag_adv_chk)
+
+        self.show_flag_unmatched_chk = QCheckBox("Unmatched")
+        self.show_flag_unmatched_chk.setChecked(self.config.get("show_flag_unmatched", True))
+        self.show_flag_unmatched_chk.setStyleSheet("font-size: 11px; color: #2dd4bf;")
+        self.show_flag_unmatched_chk.setToolTip("Show/hide Unmatched existing tag badge in file list")
+        self.show_flag_unmatched_chk.toggled.connect(lambda c: self._on_flag_visibility_toggled("show_flag_unmatched", c))
+        flags_row_layout.addWidget(self.show_flag_unmatched_chk)
+
+        self.show_flag_existing_chk = QCheckBox("Existing")
+        self.show_flag_existing_chk.setChecked(self.config.get("show_flag_existing", True))
+        self.show_flag_existing_chk.setStyleSheet("font-size: 11px; color: #58a6ff;")
+        self.show_flag_existing_chk.setToolTip("Show/hide Existing tag count badge in file list")
+        self.show_flag_existing_chk.toggled.connect(lambda c: self._on_flag_visibility_toggled("show_flag_existing", c))
+        flags_row_layout.addWidget(self.show_flag_existing_chk)
+
+        self.show_flag_detected_chk = QCheckBox("Detected")
+        self.show_flag_detected_chk.setChecked(self.config.get("show_flag_detected", True))
+        self.show_flag_detected_chk.setStyleSheet("font-size: 11px; color: #3fb950;")
+        self.show_flag_detected_chk.setToolTip("Show/hide detected tag count badge (✓ N) in file list")
+        self.show_flag_detected_chk.toggled.connect(lambda c: self._on_flag_visibility_toggled("show_flag_detected", c))
+        flags_row_layout.addWidget(self.show_flag_detected_chk)
+
+        flags_row_layout.addStretch()
+        left_layout.addLayout(flags_row_layout)
+
+        show_thumbs_cfg = self.config.get("show_thumbnails", True)
+        saved_size = self.config.get("thumbnail_size", 60)
+        initial_size = saved_size if show_thumbs_cfg else 0
+
+        self.image_list = DropListWidget()
+        self.image_list.setItemDelegate(ImageListDelegate(self.image_list))
+        self.image_list.setIconSize(QSize(initial_size, initial_size) if initial_size > 0 else QSize(0, 0))
+        self.image_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.image_list.itemClicked.connect(self._on_image_selected)
+        self.image_list.currentItemChanged.connect(self._on_current_item_changed)
+        self.image_list.files_dropped.connect(self._handle_dropped_paths)
+        left_layout.addWidget(self.image_list)
+
+        # Bottom of file list: Thumbnail Size dropdown (with None)
         view_settings_layout = QHBoxLayout()
         view_settings_layout.setContentsMargins(0, 0, 0, 0)
         view_settings_layout.setSpacing(8)
 
-        self.thumb_toggle = QCheckBox("Thumbnails")
-        self.thumb_toggle.setChecked(self.config.get("show_thumbnails", True))
-        self.thumb_toggle.toggled.connect(self._apply_thumbnail_settings)
-        view_settings_layout.addWidget(self.thumb_toggle)
-
-        view_settings_layout.addSpacing(6)
-        size_lbl = QLabel("Size:")
+        size_lbl = QLabel("Thumbnails:")
         size_lbl.setStyleSheet("color: #8b949e; font-size: 11px; background: transparent;")
         view_settings_layout.addWidget(size_lbl)
 
         self.thumb_size_combo = QComboBox()
         self.thumb_size_combo.setFixedHeight(26)
         self.thumb_size_combo.setStyleSheet("QComboBox { padding: 2px 8px; font-size: 11px; min-height: 22px; }")
+        self.thumb_size_combo.addItem("None", 0)
         self.thumb_size_combo.addItem("36px (Compact)", 36)
         self.thumb_size_combo.addItem("48px (Small)", 48)
         self.thumb_size_combo.addItem("60px (Default)", 60)
@@ -3252,52 +5197,16 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.thumb_size_combo.addItem("100px (Large)", 100)
         self.thumb_size_combo.addItem("128px (Extra Large)", 128)
 
-        saved_size = self.config.get("thumbnail_size", 60)
-        idx = self.thumb_size_combo.findData(saved_size)
+        idx = self.thumb_size_combo.findData(initial_size)
         if idx >= 0:
             self.thumb_size_combo.setCurrentIndex(idx)
         else:
-            self.thumb_size_combo.setCurrentIndex(2)
+            self.thumb_size_combo.setCurrentIndex(3)
 
         self.thumb_size_combo.currentIndexChanged.connect(self._apply_thumbnail_settings)
         view_settings_layout.addWidget(self.thumb_size_combo)
         view_settings_layout.addStretch()
-
         left_layout.addLayout(view_settings_layout)
-
-        # Row 3: Streamlined Load / Drop Toggles (Always Replace, Analyze on Load)
-        drop_options_layout = QHBoxLayout()
-        drop_options_layout.setContentsMargins(0, 0, 0, 0)
-        drop_options_layout.setSpacing(12)
-
-        self.always_replace_chk = QCheckBox("Always Replace")
-        self.always_replace_chk.setChecked(self.always_replace_on_drop)
-        self.always_replace_chk.setToolTip(
-            "When dropping images onto an existing list, automatically replace\n"
-            "the list without asking whether to replace or append."
-        )
-        self.always_replace_chk.toggled.connect(self._on_always_replace_toggled)
-        drop_options_layout.addWidget(self.always_replace_chk)
-
-        self.analyze_on_load_chk = QCheckBox("Analyze on Load")
-        self.analyze_on_load_chk.setChecked(self.analyze_on_load)
-        self.analyze_on_load_chk.setToolTip(
-            "Automatically run AI tag analysis immediately after images\n"
-            "are dropped or loaded from a folder."
-        )
-        self.analyze_on_load_chk.toggled.connect(self._on_analyze_on_load_toggled)
-        drop_options_layout.addWidget(self.analyze_on_load_chk)
-
-        drop_options_layout.addStretch()
-        left_layout.addLayout(drop_options_layout)
-
-        self.image_list = DropListWidget()
-        self.image_list.setIconSize(QSize(saved_size, saved_size) if self.thumb_toggle.isChecked() else QSize(0, 0))
-        self.image_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.image_list.itemClicked.connect(self._on_image_selected)
-        self.image_list.currentItemChanged.connect(self._on_current_item_changed)
-        self.image_list.files_dropped.connect(self._handle_dropped_paths)
-        left_layout.addWidget(self.image_list)
 
         splitter.addWidget(left_panel)
 
@@ -3327,49 +5236,80 @@ class AutoPhotoTaggerApp(QMainWindow):
         prev_header.addWidget(prev_title)
 
         prev_header.addStretch()
+
+        self.rotate_left_btn = QPushButton("↺")
+        self.rotate_left_btn.setFixedSize(28, 26)
+        self.rotate_left_btn.setToolTip("Rotate image 90° left and save to file (preserves modified date)")
+        self.rotate_left_btn.setEnabled(False)
+        self.rotate_left_btn.clicked.connect(lambda: self._transform_current_image(rot_delta=-90))
+        prev_header.addWidget(self.rotate_left_btn)
+
+        self.rotate_right_btn = QPushButton("↻")
+        self.rotate_right_btn.setFixedSize(28, 26)
+        self.rotate_right_btn.setToolTip("Rotate image 90° right and save to file (preserves modified date)")
+        self.rotate_right_btn.setEnabled(False)
+        self.rotate_right_btn.clicked.connect(lambda: self._transform_current_image(rot_delta=90))
+        prev_header.addWidget(self.rotate_right_btn)
+
+        self.flip_h_btn = QPushButton("⇄")
+        self.flip_h_btn.setFixedSize(28, 26)
+        self.flip_h_btn.setToolTip("Flip image horizontally and save to file (preserves modified date)")
+        self.flip_h_btn.setEnabled(False)
+        self.flip_h_btn.clicked.connect(lambda: self._transform_current_image(flip_h=True))
+        prev_header.addWidget(self.flip_h_btn)
+
+        self.open_folder_btn = QPushButton("📂")
+        self.open_folder_btn.setFixedSize(28, 26)
+        self.open_folder_btn.setToolTip("Open containing folder")
+        self.open_folder_btn.setEnabled(False)
+        self.open_folder_btn.clicked.connect(self._open_containing_folder)
+        prev_header.addWidget(self.open_folder_btn)
+
         self.quick_analyze_btn = QPushButton("⚡ Analyze Current Image")
         self.quick_analyze_btn.setFixedHeight(26)
         self.quick_analyze_btn.setToolTip("Analyze tags for only the currently viewed image")
         self.quick_analyze_btn.setStyleSheet("""
             QPushButton {
-                background-color: #238636;
-                color: #ffffff;
+                background-color: #21262d;
+                color: #3fb950;
                 border: 1px solid #2ea043;
                 border-radius: 4px;
                 padding: 2px 10px;
                 font-size: 11px;
                 font-weight: 600;
             }
-            QPushButton:hover { background-color: #2ea043; }
-            QPushButton:disabled { background-color: #21262d; color: #484f58; border-color: #30363d; }
+            QPushButton:hover {
+                background-color: rgba(46, 160, 67, 0.16);
+                border-color: #3fb950;
+            }
+            QPushButton:disabled { background-color: transparent; color: #484f58; border-color: #21262d; }
         """)
         self.quick_analyze_btn.setEnabled(False)
         self.quick_analyze_btn.clicked.connect(self._start_single_analysis)
         prev_header.addWidget(self.quick_analyze_btn)
 
-        prev_header.addSpacing(6)
-
-        self.layout_toggle_btn = QPushButton(
-            "⬍ Top/Bottom View" if initial_orient == Qt.Orientation.Horizontal else "⬄ Side-by-Side View"
-        )
-        self.layout_toggle_btn.setFixedHeight(26)
-        self.layout_toggle_btn.setStyleSheet("""
+        self.quick_write_btn = QPushButton("💾 Write Current Image")
+        self.quick_write_btn.setFixedHeight(26)
+        self.quick_write_btn.setToolTip("Write active tags to only the currently viewed image")
+        self.quick_write_btn.setStyleSheet("""
             QPushButton {
                 background-color: #21262d;
-                color: #e6edf3;
-                border: 1px solid #30363d;
+                color: #58a6ff;
+                border: 1px solid #388bfd;
                 border-radius: 4px;
                 padding: 2px 10px;
                 font-size: 11px;
-                font-weight: 500;
+                font-weight: 600;
             }
             QPushButton:hover {
-                border-color: #58a6ff;
-                background-color: #30363d;
+                background-color: rgba(56, 139, 253, 0.16);
+                border-color: #79c0ff;
             }
+            QPushButton:disabled { background-color: transparent; color: #484f58; border-color: #21262d; }
         """)
-        self.layout_toggle_btn.clicked.connect(self._toggle_editor_layout)
-        prev_header.addWidget(self.layout_toggle_btn)
+        self.quick_write_btn.setEnabled(False)
+        self.quick_write_btn.clicked.connect(self._start_single_write)
+        prev_header.addWidget(self.quick_write_btn)
         prev_container_layout.addLayout(prev_header)
 
         self.preview_widget = ImagePreviewWidget()
@@ -3393,16 +5333,26 @@ class AutoPhotoTaggerApp(QMainWindow):
 
         header_top_row.addSpacing(14)
 
-        self.trans_in_cat_toggle = QCheckBox("Show Translated in Categories")
-        self.trans_in_cat_toggle.setFixedHeight(26)
-        self.trans_in_cat_toggle.setToolTip(
-            "Toggle display of translated/alias tags:\n"
-            "• Checked: Show translated tags (orig → final) inline inside their categories\n"
-            "• Unchecked: Show final tags inside categories, and list translations (orig → final) separately below"
+        trans_lbl = QLabel("Translated:")
+        trans_lbl.setStyleSheet("color: #bc8cff; font-size: 11px; background: transparent;")
+        header_top_row.addWidget(trans_lbl)
+
+        self.translated_mode_combo = QComboBox()
+        self.translated_mode_combo.setFixedHeight(26)
+        self.translated_mode_combo.setStyleSheet("QComboBox { padding: 2px 8px; font-size: 11px; min-height: 22px; }")
+        self.translated_mode_combo.addItem("Show in Categories", "in_categories")
+        self.translated_mode_combo.addItem("Show Below Categories", "below")
+        self.translated_mode_combo.addItem("Show in Both", "both")
+        self.translated_mode_combo.setToolTip(
+            "Choose where alias-translated tags appear:\n"
+            "• Show in Categories: Show final translated tag in purple inside each category\n"
+            "• Show Below Categories: Show final tag in categories and orig → final in a section below\n"
+            "• Show in Both: Show final tag in categories AND orig → final in the section below"
         )
-        self.trans_in_cat_toggle.setChecked(self.show_translated_in_categories)
-        self.trans_in_cat_toggle.toggled.connect(self._on_translated_view_toggled)
-        header_top_row.addWidget(self.trans_in_cat_toggle)
+        trans_idx = self.translated_mode_combo.findData(self.translated_display_mode)
+        self.translated_mode_combo.setCurrentIndex(trans_idx if trans_idx >= 0 else 0)
+        self.translated_mode_combo.currentIndexChanged.connect(self._on_translated_view_changed)
+        header_top_row.addWidget(self.translated_mode_combo)
 
         header_top_row.addStretch()
 
@@ -3429,6 +5379,30 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.tag_size_combo.currentIndexChanged.connect(self._on_tag_size_changed)
         header_top_row.addWidget(self.tag_size_combo)
 
+        header_top_row.addSpacing(6)
+
+        self.layout_toggle_btn = QPushButton(
+            "⬍ Top/Bottom View" if initial_orient == Qt.Orientation.Horizontal else "⬄ Side-by-Side View"
+        )
+        self.layout_toggle_btn.setFixedHeight(26)
+        self.layout_toggle_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #21262d;
+                color: #e6edf3;
+                border: 1px solid #30363d;
+                border-radius: 4px;
+                padding: 2px 10px;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                border-color: #58a6ff;
+                background-color: #30363d;
+            }
+        """)
+        self.layout_toggle_btn.clicked.connect(self._toggle_editor_layout)
+        header_top_row.addWidget(self.layout_toggle_btn)
+
         tag_edit_layout.addLayout(header_top_row)
 
         # Row 2: Legend Bar (Clean pill bar, proper spacing, no overlapping)
@@ -3446,9 +5420,9 @@ class AutoPhotoTaggerApp(QMainWindow):
         legend_layout.setSpacing(12)
 
         legend_label = QLabel(
-            "<span style='color:#38bdf8;'>● Existing / Match</span> &nbsp;&nbsp; "
+            "<span style='color:#58a6ff;'>● Existing / Match</span> &nbsp;&nbsp; "
             "<span style='color:#3fb950;'>● Approved (New)</span> &nbsp;&nbsp; "
-            "<span style='color:#58a6ff;'>● Translated</span> &nbsp;&nbsp; "
+            "<span style='color:#bc8cff;'>● Translated</span> &nbsp;&nbsp; "
             "<span style='color:#f85149;'>◆ Advanced</span> &nbsp;&nbsp; "
             "<span style='color:#f0883e;'>● Pending</span> &nbsp;&nbsp; "
             "<span style='color:#8b949e; text-decoration:line-through;'>● Skipped</span>"
@@ -3468,27 +5442,118 @@ class AutoPhotoTaggerApp(QMainWindow):
                 border-radius: 6px;
             }
         """)
-        rating_card_layout = QHBoxLayout(self.rating_card)
+        rating_card_layout = QVBoxLayout(self.rating_card)
         rating_card_layout.setContentsMargins(10, 5, 10, 5)
-        rating_card_layout.setSpacing(6)
+        rating_card_layout.setSpacing(4)
 
         self.rating_label = QLabel("")
         self.rating_label.setStyleSheet("color: #8b949e; font-size: 11px; background: transparent;")
         self.rating_label.setWordWrap(True)
         rating_card_layout.addWidget(self.rating_label)
 
+        self.clip_chips_widget = QWidget()
+        self.clip_chips_widget.setStyleSheet("background: transparent;")
+        self.clip_chips_layout = FlowLayout(self.clip_chips_widget, spacing=6)
+        self.clip_chips_layout.setContentsMargins(0, 0, 0, 0)
+        self.clip_chips_widget.setVisible(False)
+        rating_card_layout.addWidget(self.clip_chips_widget)
+
         self.rating_card.setVisible(False)
         tag_edit_layout.addWidget(self.rating_card)
 
+        # Row 3b: Manual Tag Input Bar (Autocomplete + Tab/Enter to cement)
+        manual_bar = QFrame()
+        manual_bar.setStyleSheet("""
+            QFrame {
+                background-color: #161b22;
+                border: 1px solid #21262d;
+                border-radius: 6px;
+            }
+        """)
+        manual_layout = QHBoxLayout(manual_bar)
+        manual_layout.setContentsMargins(10, 4, 10, 4)
+        manual_layout.setSpacing(8)
+
+        manual_lbl = QLabel("➕ Add Tag:")
+        manual_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+        manual_layout.addWidget(manual_lbl)
+
+        self.manual_tag_input = TagInputLineEdit()
+        self.manual_tag_input.setPlaceholderText("Type tag (autocompletes from library or enter custom), press Tab / Enter to add...")
+        self.manual_tag_input.setEnabled(False)
+        self.manual_tag_input.setStyleSheet("""
+            QLineEdit {
+                background-color: #0d1117;
+                color: #e6edf3;
+                border: 1px solid #30363d;
+                border-radius: 4px;
+                padding: 3px 8px;
+                font-size: 11px;
+            }
+            QLineEdit:focus { border-color: #3fb950; }
+            QLineEdit:disabled { color: #484f58; border-color: #21262d; }
+        """)
+        self.manual_tag_completer_model = QStringListModel(self)
+        self.manual_tag_completer = QCompleter(self.manual_tag_completer_model, self)
+        self.manual_tag_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.manual_tag_completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.manual_tag_completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self.manual_tag_completer.popup().setStyleSheet("""
+            QListView {
+                background-color: #161b22;
+                color: #e6edf3;
+                border: 1px solid #30363d;
+                selection-background-color: #1f6feb;
+                selection-color: #ffffff;
+                font-size: 11px;
+                padding: 2px;
+            }
+        """)
+        self.manual_tag_input.setCompleter(self.manual_tag_completer)
+        self.manual_tag_input.tag_submitted.connect(self._add_manual_tag)
+        manual_layout.addWidget(self.manual_tag_input, stretch=1)
+
+        self.add_manual_tag_btn = QPushButton("+ Add")
+        self.add_manual_tag_btn.setFixedHeight(24)
+        self.add_manual_tag_btn.setEnabled(False)
+        self.add_manual_tag_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #21262d;
+                color: #3fb950;
+                border: 1px solid #2ea043;
+                border-radius: 4px;
+                padding: 2px 10px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background-color: rgba(46, 160, 67, 0.16); border-color: #3fb950; }
+            QPushButton:disabled { background-color: transparent; color: #484f58; border-color: #21262d; }
+        """)
+        self.add_manual_tag_btn.clicked.connect(self.manual_tag_input._submit)
+        manual_layout.addWidget(self.add_manual_tag_btn)
+
+        self._refresh_manual_tag_completer()
+        tag_edit_layout.addWidget(manual_bar)
+
         # Row 4: Tags Container (Scrollable)
         tags_scroll = QScrollArea()
+        tags_scroll.setObjectName("detectedTagsCard")
         tags_scroll.setWidgetResizable(True)
         tags_scroll.setFrameShape(QFrame.Shape.NoFrame)
         tags_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        tags_scroll.setStyleSheet("""
+            #detectedTagsCard {
+                background-color: #161b22;
+                border: 1px solid #21262d;
+                border-radius: 8px;
+            }
+        """)
+        tags_scroll.viewport().setStyleSheet("background: transparent;")
 
         self.tags_container = QWidget()
+        self.tags_container.setStyleSheet("background: transparent;")
         self.tags_vlayout = QVBoxLayout(self.tags_container)
-        self.tags_vlayout.setContentsMargins(4, 4, 4, 4)
+        self.tags_vlayout.setContentsMargins(10, 8, 10, 8)
         self.tags_vlayout.setSpacing(8)
 
         tags_scroll.setWidget(self.tags_container)
@@ -3536,7 +5601,7 @@ class AutoPhotoTaggerApp(QMainWindow):
                 font-weight: 500;
             }
             QPushButton:hover {
-                background-color: #da363322;
+                background-color: rgba(218, 54, 51, 0.13);
                 border-color: #f85149;
             }
             QPushButton:disabled {
@@ -3547,6 +5612,32 @@ class AutoPhotoTaggerApp(QMainWindow):
         """)
         self.clear_existing_btn.clicked.connect(self._clear_all_existing_tags)
         ex_header.addWidget(self.clear_existing_btn)
+
+        self.clear_nonmatching_btn = QPushButton("✕ Clear Non-Matching")
+        self.clear_nonmatching_btn.setToolTip("Grey out existing tags that are not in the newly detected tags (will be removed when writing)")
+        self.clear_nonmatching_btn.setFixedHeight(24)
+        self.clear_nonmatching_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #21262d;
+                color: #2dd4bf;
+                border: 1px solid #30363d;
+                border-radius: 4px;
+                padding: 2px 10px;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: rgba(45, 212, 191, 0.14);
+                border-color: #2dd4bf;
+            }
+            QPushButton:disabled {
+                color: #484f58;
+                border-color: #21262d;
+                background-color: transparent;
+            }
+        """)
+        self.clear_nonmatching_btn.clicked.connect(self._clear_non_matching_existing_tags)
+        ex_header.addWidget(self.clear_nonmatching_btn)
 
         self.restore_existing_btn = QPushButton("↺ Restore All")
         self.restore_existing_btn.setToolTip("Restore all greyed-out existing tags")
@@ -3562,7 +5653,7 @@ class AutoPhotoTaggerApp(QMainWindow):
                 font-weight: 500;
             }
             QPushButton:hover {
-                background-color: #1f6feb22;
+                background-color: rgba(31, 111, 235, 0.13);
                 border-color: #58a6ff;
             }
             QPushButton:disabled {
@@ -3642,6 +5733,85 @@ class AutoPhotoTaggerApp(QMainWindow):
 
         footer.addSpacing(6)
 
+        # Load / Drop Toggles (bottom status bar)
+        self.always_replace_chk = QCheckBox("Always Replace")
+        self.always_replace_chk.setChecked(self.always_replace_on_drop)
+        self.always_replace_chk.setStyleSheet("font-size: 11px;")
+        self.always_replace_chk.setToolTip(
+            "When dropping images onto an existing list, automatically replace\n"
+            "the list without asking whether to replace or append."
+        )
+        self.always_replace_chk.toggled.connect(self._on_always_replace_toggled)
+        footer.addWidget(self.always_replace_chk)
+
+        self.analyze_on_load_chk = QCheckBox("Analyze on Load")
+        self.analyze_on_load_chk.setChecked(self.analyze_on_load)
+        self.analyze_on_load_chk.setStyleSheet("font-size: 11px;")
+        self.analyze_on_load_chk.setToolTip(
+            "Automatically run AI tag analysis immediately after images\n"
+            "are dropped or loaded from a folder."
+        )
+        self.analyze_on_load_chk.toggled.connect(self._on_analyze_on_load_toggled)
+        footer.addWidget(self.analyze_on_load_chk)
+
+        footer.addSpacing(6)
+
+        # Model Selector Dropdown (bottom status bar)
+        model_lbl = QLabel("Model:")
+        model_lbl.setStyleSheet("color: #8b949e; font-size: 11px; background: transparent;")
+        footer.addWidget(model_lbl)
+
+        self.model_combo = QComboBox()
+        self.model_combo.setFixedHeight(24)
+        self.model_combo.setStyleSheet("QComboBox { padding: 2px 8px; font-size: 11px; min-height: 20px; }")
+        for k, v in AVAILABLE_MODELS.items():
+            self.model_combo.addItem(v["name"], k)
+        current_idx = self.model_combo.findData(self.engine.model_key)
+        if current_idx >= 0:
+            self.model_combo.setCurrentIndex(current_idx)
+        self.model_combo.currentIndexChanged.connect(self._on_model_changed)
+        footer.addWidget(self.model_combo)
+
+        self.run_clip_chk = QCheckBox("Run CLIP")
+        self.run_clip_chk.setChecked(self.custom_attributes.get("enabled", True))
+        self.run_clip_chk.setStyleSheet("font-size: 11px;")
+        self.run_clip_chk.setToolTip("Enable or disable the CLIP custom attribute pass during analysis")
+        self.run_clip_chk.toggled.connect(self._on_run_clip_toggled)
+        footer.addWidget(self.run_clip_chk)
+
+        footer.addSpacing(4)
+
+        # Confidence Threshold Slider (bottom status bar)
+        conf_lbl = QLabel("Confidence:")
+        conf_lbl.setStyleSheet("color: #8b949e; font-size: 11px; background: transparent;")
+        footer.addWidget(conf_lbl)
+
+        self.threshold_slider = QSlider(Qt.Orientation.Horizontal)
+        self.threshold_slider.setRange(10, 80)
+        self.threshold_slider.setValue(int(self.engine.general_threshold * 100))
+        self.threshold_slider.setFixedWidth(100)
+        self.threshold_slider.valueChanged.connect(self._on_threshold_changed)
+        footer.addWidget(self.threshold_slider)
+
+        self.threshold_label = QLabel(f"{self.engine.general_threshold:.2f}")
+        self.threshold_label.setStyleSheet("""
+            QLabel {
+                background-color: #21262d;
+                color: #58a6ff;
+                border: 1px solid #30363d;
+                border-radius: 4px;
+                padding: 2px 6px;
+                font-family: Consolas, monospace;
+                font-weight: bold;
+                font-size: 11px;
+            }
+        """)
+        self.threshold_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.threshold_label.setFixedWidth(42)
+        footer.addWidget(self.threshold_label)
+
+        footer.addSpacing(6)
+
         # ExifTool Status Button / Badge (bottom right)
         self.exif_btn = QPushButton("ExifTool...")
         self.exif_btn.setFixedHeight(24)
@@ -3664,6 +5834,24 @@ class AutoPhotoTaggerApp(QMainWindow):
         """)
         footer.addWidget(self.device_badge)
         self._update_exif_badge()
+
+        # Build / Version Badge (bottom right)
+        build_badge = QLabel(APP_BUILD_STRING)
+        build_badge.setFixedHeight(24)
+        build_badge.setStyleSheet("""
+            QLabel {
+                background-color: #21262d;
+                color: #8b949e;
+                border: 1px solid #30363d;
+                border-radius: 6px;
+                padding: 2px 8px;
+                font-family: Consolas, monospace;
+                font-size: 11px;
+                font-weight: 600;
+            }
+        """)
+        build_badge.setToolTip(f"Auto Photo Tagger {APP_BUILD_STRING}")
+        footer.addWidget(build_badge)
 
         main_layout.addLayout(footer)
 
@@ -3696,7 +5884,7 @@ class AutoPhotoTaggerApp(QMainWindow):
         if is_gpu:
             icon = "⚡"
             self.device_badge.setStyleSheet("""
-                background-color: #23863622;
+                background-color: rgba(35, 134, 54, 0.13);
                 color: #3fb950;
                 border: 1px solid #2ea043;
                 border-radius: 6px;
@@ -3707,7 +5895,7 @@ class AutoPhotoTaggerApp(QMainWindow):
         else:
             icon = "💻"
             self.device_badge.setStyleSheet("""
-                background-color: #388bfd1a;
+                background-color: rgba(56, 139, 253, 0.1);
                 color: #58a6ff;
                 border: 1px solid #388bfd;
                 border-radius: 6px;
@@ -3728,7 +5916,7 @@ class AutoPhotoTaggerApp(QMainWindow):
             self.exif_btn.setText("ExifTool ✓")
             self.exif_btn.setStyleSheet("""
                 QPushButton {
-                    background-color: #23863622;
+                    background-color: rgba(35, 134, 54, 0.13);
                     color: #3fb950;
                     border: 1px solid #2ea043;
                     border-radius: 6px;
@@ -3736,14 +5924,14 @@ class AutoPhotoTaggerApp(QMainWindow):
                     font-weight: 600;
                     font-size: 11px;
                 }
-                QPushButton:hover { background-color: #23863644; }
+                QPushButton:hover { background-color: rgba(35, 134, 54, 0.27); }
             """)
             self.exif_btn.setToolTip(f"ExifTool active: {self.metadata_handler.exiftool_path}\nClick to change location or update.")
         else:
             self.exif_btn.setText("ExifTool ✕")
             self.exif_btn.setStyleSheet("""
                 QPushButton {
-                    background-color: #d2992222;
+                    background-color: rgba(210, 153, 34, 0.13);
                     color: #f0883e;
                     border: 1px solid #d29922;
                     border-radius: 6px;
@@ -3751,7 +5939,7 @@ class AutoPhotoTaggerApp(QMainWindow):
                     font-weight: 600;
                     font-size: 11px;
                 }
-                QPushButton:hover { background-color: #d2992244; }
+                QPushButton:hover { background-color: rgba(210, 153, 34, 0.27); }
             """)
             self.exif_btn.setToolTip("ExifTool not detected. Click to locate existing or download.")
 
@@ -3898,7 +6086,9 @@ class AutoPhotoTaggerApp(QMainWindow):
         TagChip.current_size = new_size
         self.config["tag_chip_size"] = new_size
         self._save_config()
+        self._refresh_manual_tag_completer()
         if self.selected_path:
+            self._update_existing_tags_display()
             self._refresh_tag_display(self.selected_path)
             self._update_existing_tags_display()
 
@@ -3932,6 +6122,16 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.analyze_on_load = checked
         self.config["analyze_on_load"] = checked
         self._save_config()
+
+    def _on_run_clip_toggled(self, checked: bool):
+        self.custom_attributes["enabled"] = checked
+        save_custom_attributes(self.custom_attributes)
+        if hasattr(self, "library_manager") and hasattr(self.library_manager, "attr_enabled_chk"):
+            self.library_manager.attr_enabled_chk.blockSignals(True)
+            self.library_manager.attr_enabled_chk.setChecked(checked)
+            self.library_manager.attr_enabled_chk.blockSignals(False)
+            self.library_manager.custom_attrs_data["enabled"] = checked
+        self.status_label.setText(f"CLIP custom attributes {'enabled' if checked else 'disabled'}")
 
     def _handle_dropped_paths(self, paths: list):
         """Process dropped image files or folders."""
@@ -3985,6 +6185,7 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.results.clear()
         self.processed_tags.clear()
         self.edited_tags.clear()
+        self.manual_tags.clear()
         self.skipped_tags.clear()
         self.existing_tags.clear()
         self.thumbnail_cache.clear()
@@ -4000,6 +6201,10 @@ class AutoPhotoTaggerApp(QMainWindow):
         if self.metadata_handler:
             def on_meta(meta):
                 self.existing_tags = meta
+                for i in range(self.image_list.count()):
+                    item = self.image_list.item(i)
+                    p = item.data(Qt.ItemDataRole.UserRole)
+                    self._update_image_list_item(item, p)
                 self._update_existing_tags_display()
                 if self.selected_path:
                     self._refresh_tag_display(self.selected_path)
@@ -4010,9 +6215,8 @@ class AutoPhotoTaggerApp(QMainWindow):
             self.meta_reader.start()
 
         # Add items to virtualized list and launch async thumbnail rendering
-        show_thumbs = self.thumb_toggle.isChecked()
-        size = self.thumb_size_combo.currentData() or 60
-        self.image_list.setIconSize(QSize(size, size) if show_thumbs else QSize(0, 0))
+        size = self.thumb_size_combo.currentData() or 0
+        self.image_list.setIconSize(QSize(size, size) if size > 0 else QSize(0, 0))
 
         for p in self.image_paths:
             item = QListWidgetItem()
@@ -4025,10 +6229,18 @@ class AutoPhotoTaggerApp(QMainWindow):
             thumb_task.signals.loaded.connect(self._on_thumbnail_ready)
             self.thread_pool.start(thumb_task)
 
+        if hasattr(self, "filter_all_btn"):
+            self.filter_all_btn.setChecked(True)
         if hasattr(self, "filter_pending_btn"):
             self.filter_pending_btn.setChecked(False)
             self.filter_pending_btn.setText("⚠️ Pending")
             self.filter_pending_btn.setEnabled(True)
+        if hasattr(self, "filter_unmatched_btn"):
+            self.filter_unmatched_btn.setChecked(False)
+            self.filter_unmatched_btn.setEnabled(True)
+        if hasattr(self, "filter_existing_btn"):
+            self.filter_existing_btn.setChecked(False)
+            self.filter_existing_btn.setEnabled(True)
 
         if self.image_paths:
             self.image_list.setCurrentRow(0)
@@ -4090,6 +6302,7 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.results.clear()
         self.processed_tags.clear()
         self.edited_tags.clear()
+        self.manual_tags.clear()
         self.skipped_tags.clear()
         self.existing_tags.clear()
         self.thumbnail_cache.clear()
@@ -4099,15 +6312,28 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.status_label.setText("Ready")
         self.analyze_btn.setEnabled(False)
         self.quick_analyze_btn.setEnabled(False)
+        self.quick_write_btn.setEnabled(False)
+        if hasattr(self, "manual_tag_input"):
+            self.manual_tag_input.setEnabled(False)
+            self.add_manual_tag_btn.setEnabled(False)
         self.write_btn.setEnabled(False)
         self.rating_label.setText("")
+        self._clear_clip_chips()
         self.rating_card.setVisible(False)
         self._update_existing_tags_display()
 
+        if hasattr(self, "filter_all_btn"):
+            self.filter_all_btn.setChecked(True)
         if hasattr(self, "filter_pending_btn"):
             self.filter_pending_btn.setChecked(False)
             self.filter_pending_btn.setText("⚠️ Pending")
             self.filter_pending_btn.setEnabled(False)
+        if hasattr(self, "filter_unmatched_btn"):
+            self.filter_unmatched_btn.setChecked(False)
+            self.filter_unmatched_btn.setEnabled(False)
+        if hasattr(self, "filter_existing_btn"):
+            self.filter_existing_btn.setChecked(False)
+            self.filter_existing_btn.setEnabled(False)
 
         while self.tags_vlayout.count():
             item = self.tags_vlayout.takeAt(0)
@@ -4118,10 +6344,9 @@ class AutoPhotoTaggerApp(QMainWindow):
     # ── View Settings & Orientation ──────────────────────────────────────────
 
     def _apply_thumbnail_settings(self):
-        """Toggle thumbnails on/off or change thumbnail icon size."""
-        show = self.thumb_toggle.isChecked()
-        size = self.thumb_size_combo.currentData() or 60
-        self.thumb_size_combo.setEnabled(show)
+        """Change thumbnail icon size (0 = None / hidden)."""
+        size = self.thumb_size_combo.currentData() or 0
+        show = size > 0
         self.image_list.setIconSize(QSize(size, size) if show else QSize(0, 0))
 
         for i in range(self.image_list.count()):
@@ -4136,9 +6361,11 @@ class AutoPhotoTaggerApp(QMainWindow):
                 item.setIcon(QIcon(scaled))
             else:
                 item.setIcon(QIcon())
+            self._update_image_list_item(item, p)
 
         self.config["show_thumbnails"] = show
-        self.config["thumbnail_size"] = size
+        if show:
+            self.config["thumbnail_size"] = size
         self._save_config()
 
     def _toggle_editor_layout(self):
@@ -4160,9 +6387,9 @@ class AutoPhotoTaggerApp(QMainWindow):
 
     def _on_thumbnail_ready(self, path: str, pixmap: QPixmap):
         self.thumbnail_cache[path] = pixmap
-        if not self.thumb_toggle.isChecked():
+        size = self.thumb_size_combo.currentData() or 0
+        if size <= 0:
             return
-        size = self.thumb_size_combo.currentData() or 60
         scaled = pixmap.scaled(
             QSize(size, size),
             Qt.AspectRatioMode.KeepAspectRatio,
@@ -4174,12 +6401,82 @@ class AutoPhotoTaggerApp(QMainWindow):
                 item.setIcon(QIcon(scaled))
                 break
 
+    def _get_existing_mismatch_context(self, path: str) -> tuple:
+        """Return (adv_enabled, has_analysis, detected_final_set) for evaluating existing tags on path."""
+        adv_enabled = getattr(self, "advanced_tags_enabled", True)
+        processed = self.processed_tags.get(path)
+        has_analysis = (
+            processed is not None
+            and "error" not in self.results.get(path, {})
+        )
+        detected_final = set()
+        if has_analysis:
+            detected_final = {
+                normalize_tag(d)
+                for d in processed.get("final_tags", [])
+                if adv_enabled or not self.tag_library.is_advanced(d)
+            }
+        return adv_enabled, has_analysis, detected_final
+
+    def _get_existing_tag_mismatch_reason(self, path: str, tag: str, context: tuple = None) -> str:
+        """Return a reason string if an existing tag is not in the newly detected tags (requires analysis)."""
+        adv_enabled, has_analysis, detected_final = context or self._get_existing_mismatch_context(path)
+        if not has_analysis:
+            return ""
+
+        norm = normalize_tag(tag)
+        if norm in detected_final:
+            return ""
+
+        status, final_tag, _ = self.tag_library.get_status(tag)
+        if status == "blocked":
+            return "Not in detected tags (blocked in library)"
+        if not adv_enabled and (self.tag_library.is_advanced(tag) or self.tag_library.is_advanced(final_tag)):
+            return "Not in detected tags (Advanced mode is OFF)"
+        if status == "approved" and normalize_tag(final_tag) != norm:
+            return f"Not in detected tags (alias → '{format_tag(final_tag)}')"
+        if status == "pending":
+            return "Not in detected tags (not in library)"
+        return "Not in detected tags"
+
+    def _count_non_matching_existing_tags(self, path: str, include_skipped: bool = False) -> int:
+        """Count existing tags on path that are not in newly detected tags."""
+        existing = self._get_existing_tags(path)
+        if not existing:
+            return 0
+        skipped = set() if include_skipped else self.skipped_tags.get(path, set())
+        ctx = self._get_existing_mismatch_context(path)
+        return sum(
+            1 for t in existing
+            if normalize_tag(t) not in skipped and self._get_existing_tag_mismatch_reason(path, t, ctx)
+        )
+
+    def _refresh_list_item_for_path(self, path: str):
+        """Refresh the QListWidgetItem matching path."""
+        for i in range(self.image_list.count()):
+            item = self.image_list.item(i)
+            if item.data(Qt.ItemDataRole.UserRole) == path:
+                self._update_image_list_item(item, path)
+                break
+
     def _update_image_list_item(self, item: QListWidgetItem, path: str):
-        """Update a list item's text, prefix badge, color, and background based on tag status."""
+        """Update a list item's color-coded badges, filename color, and tooltip."""
         fname = Path(path).name
         proc = self.processed_tags.get(path)
+        existing_n = len(self._get_existing_tags(path))
+        active_mismatch_n = self._count_non_matching_existing_tags(path, include_skipped=False)
+        total_mismatch_n = self._count_non_matching_existing_tags(path, include_skipped=True)
+        thumbs_on = (self.thumb_size_combo.currentData() or 0) > 0 if hasattr(self, "thumb_size_combo") else True
 
-        font = item.font()
+        show_pend = not hasattr(self, "show_flag_pending_chk") or self.show_flag_pending_chk.isChecked()
+        show_adv = not hasattr(self, "show_flag_adv_chk") or self.show_flag_adv_chk.isChecked()
+        show_unmatched = not hasattr(self, "show_flag_unmatched_chk") or self.show_flag_unmatched_chk.isChecked()
+        show_existing = not hasattr(self, "show_flag_existing_chk") or self.show_flag_existing_chk.isChecked()
+        show_detected = not hasattr(self, "show_flag_detected_chk") or self.show_flag_detected_chk.isChecked()
+
+        badges = []
+        tips = [fname]
+
         if proc:
             adv_enabled = getattr(self, "advanced_tags_enabled", True)
             raw_approved = proc.get("approved", [])
@@ -4196,54 +6493,78 @@ class AutoPhotoTaggerApp(QMainWindow):
                 adv_n = 0
 
             if pend_n > 0:
-                adv_prefix = f"◆ [{adv_n} ADV]  " if adv_n > 0 else ""
-                item.setText(f"⚠️ [?{pend_n} PENDING]  {adv_prefix}{fname}  (✓{app_n})")
-                item.setForeground(QBrush(QColor("#f0883e")))
-                item.setBackground(QBrush(QColor(210, 153, 34, 40)))
-                font.setBold(True)
-                item.setFont(font)
-                adv_tip = f"\n• ◆ {adv_n} advanced tag(s) detected" if adv_n > 0 else ""
-                item.setToolTip(f"{fname}\n• ⚠️ {pend_n} tag(s) pending approval (not written until approved){adv_tip}\n• ✓ {app_n} approved tag(s)")
+                if show_pend:
+                    badges.append((f"⚠️ ?{pend_n} Pending", "#f0883e"))
+                tips.append(f"• ⚠️ {pend_n} tag(s) pending approval (excluded from write)")
+            if adv_n > 0:
+                if show_adv:
+                    badges.append((f"◆ {adv_n} Adv", "#f85149"))
+                tips.append(f"• ◆ {adv_n} advanced tag(s) detected")
+            if active_mismatch_n > 0:
+                if show_unmatched:
+                    badges.append((f"≠ {active_mismatch_n} Unmatched", "#2dd4bf"))
+                tips.append(f"• ≠ {active_mismatch_n} existing tag(s) not in newly detected tags")
+            elif total_mismatch_n > 0:
+                if show_unmatched:
+                    badges.append((f"≠ {total_mismatch_n} Cleared", "#3fb950"))
+                tips.append(f"• ≠ {total_mismatch_n} unmatched existing tag(s) cleared")
+            if existing_n > 0:
+                if show_existing:
+                    badges.append((f"🏷️ {existing_n} Existing", "#58a6ff"))
+                tips.append(f"• 🏷️ {existing_n} existing tag(s) on file")
+            if app_n > 0:
+                if show_detected:
+                    badges.append((f"✓ {app_n}", "#3fb950"))
+                tips.append(f"• ✓ {app_n} approved tag(s) ready")
+            elif pend_n == 0 and adv_n == 0:
+                if show_detected:
+                    badges.append(("○ 0 tags", "#8b949e"))
+                tips.append("• 0 tags detected above confidence threshold")
+
+            if pend_n > 0 or active_mismatch_n > 0:
+                fname_color = "#e6edf3"
             elif adv_n > 0:
-                item.setText(f"◆ [{adv_n} ADV]  {fname}  (✓{app_n})")
-                item.setForeground(QBrush(QColor("#f85149")))
-                item.setBackground(QBrush(QColor(218, 54, 51, 35)))
-                font.setBold(True)
-                item.setFont(font)
-                item.setToolTip(f"{fname}\n• ◆ {adv_n} advanced tag(s) detected\n• ✓ {app_n} approved tag(s)")
-            elif app_n > 0:
-                # All detected tags approved / ready
-                item.setText(f"✓ {fname}  [{app_n}]")
-                item.setForeground(QBrush(QColor("#3fb950")))
-                item.setBackground(QBrush(QColor(0, 0, 0, 0)))
-                font.setBold(False)
-                item.setFont(font)
-                item.setToolTip(f"{fname}\n• ✓ All {app_n} detected tag(s) approved and ready")
+                fname_color = "#f85149"
+            elif app_n > 0 or total_mismatch_n > 0:
+                fname_color = "#3fb950"
             else:
-                # Analyzed but 0 tags
-                item.setText(f"○ {fname}  [0 tags]")
-                item.setForeground(QBrush(QColor("#8b949e")))
-                item.setBackground(QBrush(QColor(0, 0, 0, 0)))
-                font.setBold(False)
-                item.setFont(font)
-                item.setToolTip(f"{fname}\n• 0 tags detected above confidence threshold")
+                fname_color = "#8b949e"
+
+            bg_color = QColor(210, 153, 34, 24) if (pend_n > 0 or active_mismatch_n > 0) else QColor(0, 0, 0, 0)
         else:
-            # Unanalyzed
-            item.setText(fname)
-            item.setForeground(QBrush(QColor("#c9d1d9")))
-            item.setBackground(QBrush(QColor(0, 0, 0, 0)))
-            font.setBold(False)
-            item.setFont(font)
-            item.setToolTip(fname)
+            if existing_n > 0:
+                if show_existing:
+                    badges.append((f"🏷️ {existing_n} Existing", "#58a6ff"))
+                tips.append(f"• 🏷️ {existing_n} existing tag(s) on file")
+                fname_color = "#58a6ff"
+            else:
+                fname_color = "#c9d1d9"
+            bg_color = QColor(0, 0, 0, 0)
+
+        item.setData(Qt.ItemDataRole.UserRole + 1, {
+            "fname": fname,
+            "fname_color": fname_color,
+            "badges": badges,
+            "thumbs_on": thumbs_on,
+        })
+        item.setText(fname)
+        item.setBackground(QBrush(bg_color))
+        item.setToolTip("\n".join(tips))
 
     def _apply_list_filters(self):
-        """Apply active Pending / Advanced filters to the image list."""
+        """Apply active Pending / Advanced / Unmatched / Existing filters to the image list."""
         want_pending = hasattr(self, "filter_pending_btn") and self.filter_pending_btn.isChecked()
         want_adv = (
             getattr(self, "advanced_tags_enabled", True)
             and hasattr(self, "filter_advanced_btn")
             and self.filter_advanced_btn.isChecked()
         )
+        want_unmatched = hasattr(self, "filter_unmatched_btn") and self.filter_unmatched_btn.isChecked()
+        want_existing = hasattr(self, "filter_existing_btn") and self.filter_existing_btn.isChecked()
+
+        if hasattr(self, "filter_all_btn"):
+            self.filter_all_btn.setChecked(not (want_pending or want_adv or want_unmatched or want_existing))
+
         for i in range(self.image_list.count()):
             item = self.image_list.item(i)
             p = item.data(Qt.ItemDataRole.UserRole)
@@ -4258,7 +6579,23 @@ class AutoPhotoTaggerApp(QMainWindow):
             if want_adv and not hide:
                 if len(proc.get("advanced", [])) == 0:
                     hide = True
+            if want_unmatched and not hide:
+                if self._count_non_matching_existing_tags(p, include_skipped=True) == 0:
+                    hide = True
+            if want_existing and not hide:
+                if len(self._get_existing_tags(p)) == 0:
+                    hide = True
             item.setHidden(hide)
+
+    def _show_all_images_filter(self):
+        """Reset all list filters and show every loaded image."""
+        for btn_name in ("filter_pending_btn", "filter_advanced_btn", "filter_unmatched_btn", "filter_existing_btn"):
+            btn = getattr(self, btn_name, None)
+            if btn and btn.isChecked():
+                btn.blockSignals(True)
+                btn.setChecked(False)
+                btn.blockSignals(False)
+        self._apply_list_filters()
 
     def _toggle_pending_filter(self, checked: bool):
         """Filter the image list to only show files with pending tags."""
@@ -4267,6 +6604,56 @@ class AutoPhotoTaggerApp(QMainWindow):
     def _toggle_advanced_filter(self, checked: bool):
         """Filter the image list to only show files with advanced tags."""
         self._apply_list_filters()
+
+    def _toggle_unmatched_filter(self, checked: bool):
+        """Filter the image list to only show files with non-matching existing tags."""
+        self._apply_list_filters()
+
+    def _toggle_existing_filter(self, checked: bool):
+        """Filter the image list to only show files that have existing metadata tags."""
+        self._apply_list_filters()
+
+    def _on_flag_visibility_toggled(self, config_key: str, checked: bool):
+        """Save flag badge visibility preference and refresh all list items."""
+        self.config[config_key] = checked
+        self._save_config()
+        for i in range(self.image_list.count()):
+            item = self.image_list.item(i)
+            p = item.data(Qt.ItemDataRole.UserRole)
+            self._update_image_list_item(item, p)
+
+    def _clear_non_matching_all_images(self):
+        """Grey out all non-matching existing tags across every image in the list."""
+        if not self.image_paths:
+            return
+        cleared_tags = 0
+        affected_images = 0
+        for p in self.image_paths:
+            existing = self._get_existing_tags(p)
+            if not existing:
+                continue
+            ctx = self._get_existing_mismatch_context(p)
+            skipped = self.skipped_tags.setdefault(p, set())
+            img_cleared = 0
+            for t in existing:
+                norm = normalize_tag(t)
+                if norm not in skipped and self._get_existing_tag_mismatch_reason(p, t, ctx):
+                    skipped.add(norm)
+                    img_cleared += 1
+            if img_cleared > 0:
+                cleared_tags += img_cleared
+                affected_images += 1
+                self._refresh_list_item_for_path(p)
+
+        self._update_existing_tags_display()
+        if self.selected_path:
+            self._refresh_tag_display(self.selected_path)
+        self._apply_list_filters()
+        self._check_write_button_state()
+        if cleared_tags > 0:
+            self.status_label.setText(f"Greyed out {cleared_tags} non-matching tag(s) across {affected_images} image(s) ✓")
+        else:
+            self.status_label.setText("No active non-matching existing tags found across loaded images.")
 
     def _on_advanced_tags_toggled(self, checked: bool):
         """Toggle global Advanced Tags visibility and writing."""
@@ -4344,6 +6731,7 @@ class AutoPhotoTaggerApp(QMainWindow):
         if not self.selected_path:
             self.existing_count_lbl.setText("")
             self.clear_existing_btn.setEnabled(False)
+            self.clear_nonmatching_btn.setEnabled(False)
             self.restore_existing_btn.setEnabled(False)
             lbl = QLabel("(No image selected — select an image to inspect or edit existing metadata tags)")
             lbl.setStyleSheet("color: #6e7681; font-style: italic; font-size: 11px; background: transparent; padding: 2px 4px;")
@@ -4366,6 +6754,7 @@ class AutoPhotoTaggerApp(QMainWindow):
                 lbl = QLabel("(No existing metadata tags on this image)")
                 lbl.setStyleSheet("color: #6e7681; font-style: italic; font-size: 11px; background: transparent; padding: 2px 4px;")
             self.clear_existing_btn.setEnabled(False)
+            self.clear_nonmatching_btn.setEnabled(False)
             self.restore_existing_btn.setEnabled(False)
             self.existing_flow.addWidget(lbl)
             return
@@ -4382,16 +6771,32 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.clear_existing_btn.setEnabled(n_active > 0)
         self.restore_existing_btn.setEnabled(n_skipped > 0)
 
-        adv_enabled = getattr(self, "advanced_tags_enabled", True)
+        ctx = self._get_existing_mismatch_context(self.selected_path)
+        adv_enabled = ctx[0]
+        n_nonmatching_active = 0
+
         for t in existing:
             norm = normalize_tag(t)
             is_skp = norm in skipped
             is_adv = adv_enabled and self.tag_library.is_advanced(t)
-            chip = TagChip(t, "existing", is_skipped=is_skp, source_raw_tag=t, is_advanced=is_adv)
+            mismatch_reason = self._get_existing_tag_mismatch_reason(self.selected_path, t, ctx)
+            if mismatch_reason and not is_skp:
+                n_nonmatching_active += 1
+
+            chip = TagChip(
+                t,
+                "existing",
+                is_skipped=is_skp,
+                source_raw_tag=t,
+                is_advanced=is_adv,
+                mismatch_reason=mismatch_reason,
+            )
             chip.toggled.connect(lambda _, t_name=t: self._toggle_tag_skip(t_name, self.selected_path))
             chip.aliased.connect(lambda t_name, pos: self._alias_tag(t_name, pos, self.selected_path))
             chip.menu_requested.connect(lambda raw, canon, cat_type, pos: self._show_tag_context_menu(raw, canon, cat_type, pos, self.selected_path))
             self.existing_flow.addWidget(chip)
+
+        self.clear_nonmatching_btn.setEnabled(n_nonmatching_active > 0)
 
     def _clear_all_existing_tags(self):
         """Grey out (skip) all existing tags for the currently selected image."""
@@ -4408,6 +6813,27 @@ class AutoPhotoTaggerApp(QMainWindow):
 
         self._update_existing_tags_display()
         self._refresh_tag_display(self.selected_path)
+        self._refresh_list_item_for_path(self.selected_path)
+        self._check_write_button_state()
+
+    def _clear_non_matching_existing_tags(self):
+        """Grey out (skip) existing tags that don't match detected tags or library rules."""
+        if not self.selected_path:
+            return
+        existing = self._get_existing_tags(self.selected_path)
+        if not existing:
+            return
+        if self.selected_path not in self.skipped_tags:
+            self.skipped_tags[self.selected_path] = set()
+
+        ctx = self._get_existing_mismatch_context(self.selected_path)
+        for t in existing:
+            if self._get_existing_tag_mismatch_reason(self.selected_path, t, ctx):
+                self.skipped_tags[self.selected_path].add(normalize_tag(t))
+
+        self._update_existing_tags_display()
+        self._refresh_tag_display(self.selected_path)
+        self._refresh_list_item_for_path(self.selected_path)
         self._check_write_button_state()
 
     def _restore_all_existing_tags(self):
@@ -4423,38 +6849,198 @@ class AutoPhotoTaggerApp(QMainWindow):
 
         self._update_existing_tags_display()
         self._refresh_tag_display(self.selected_path)
+        self._refresh_list_item_for_path(self.selected_path)
         self._check_write_button_state()
 
     def _check_write_button_state(self):
-        """Enable Write button if images are loaded, ExifTool is ready, and there are tags or edits."""
+        """Enable Write buttons if images are loaded, ExifTool is ready, and there are tags or edits."""
         if self.is_processing or not self.image_paths or not self.metadata_handler:
             self.write_btn.setEnabled(False)
+            self.quick_write_btn.setEnabled(False)
             return
 
-        has_content = bool(self.processed_tags or self.skipped_tags or self.existing_tags)
+        has_content = bool(self.processed_tags or self.skipped_tags or self.existing_tags or self.manual_tags)
         self.write_btn.setEnabled(has_content)
+        self.quick_write_btn.setEnabled(has_content and self.selected_path is not None)
+
+    def _refresh_manual_tag_completer(self):
+        """Populate manual tag autocomplete from approved library tags and aliases."""
+        if not hasattr(self, "manual_tag_completer_model"):
+            return
+        adv_enabled = getattr(self, "advanced_tags_enabled", True)
+        suggestions = set()
+        for cat, tags_dict in self.tag_library.approved.items():
+            for tag, aliases in tags_dict.items():
+                if not adv_enabled and self.tag_library.is_advanced(tag):
+                    continue
+                suggestions.add(format_tag(tag))
+                for alias in aliases:
+                    suggestions.add(format_tag(alias))
+        self.manual_tag_completer_model.setStringList(sorted(suggestions, key=str.lower))
+
+    def _add_manual_tag(self, raw_tag: str):
+        """Add a manually typed tag (library or custom) to the currently selected image."""
+        if not self.selected_path:
+            return
+        norm = normalize_tag(raw_tag)
+        if not norm:
+            return
+
+        # Resolve alias to canonical tag if it's an alias in the library
+        status, final_tag, _ = self.tag_library.get_status(raw_tag)
+        target_tag = final_tag if status == "approved" else norm
+
+        tags_list = self.manual_tags.setdefault(self.selected_path, [])
+        if normalize_tag(target_tag) not in {normalize_tag(t) for t in tags_list}:
+            tags_list.append(target_tag)
+
+        # Un-skip if it was previously skipped
+        if self.selected_path in self.skipped_tags:
+            self.skipped_tags[self.selected_path].discard(normalize_tag(target_tag))
+
+        self._refresh_tag_display(self.selected_path)
+        self._check_write_button_state()
+        self.status_label.setText(f"Added tag '{format_tag(target_tag)}' to current image ✓")
+
+    def _remove_manual_tag(self, tag: str, path: str):
+        """Remove a manually added tag from path."""
+        if path not in self.manual_tags:
+            return
+        norm = normalize_tag(tag)
+        self.manual_tags[path] = [t for t in self.manual_tags[path] if normalize_tag(t) != norm]
+        if not self.manual_tags[path]:
+            del self.manual_tags[path]
+        self._refresh_tag_display(path)
+        self._check_write_button_state()
 
     def _select_image(self, path: str):
         self.selected_path = path
         if not self.is_processing:
             self.quick_analyze_btn.setEnabled(True)
+        if hasattr(self, "rotate_left_btn"):
+            self.rotate_left_btn.setEnabled(True)
+            self.rotate_right_btn.setEnabled(True)
+            self.flip_h_btn.setEnabled(True)
+        if hasattr(self, "open_folder_btn"):
+            self.open_folder_btn.setEnabled(True)
+        if hasattr(self, "manual_tag_input"):
+            self.manual_tag_input.setEnabled(True)
+            self.add_manual_tag_btn.setEnabled(True)
 
         # Show high-res preview via preview_widget
-        self.preview_widget.set_image(path)
+        rot = getattr(self, "image_rotations", {}).get(path, 0)
+        self.preview_widget.set_image(path, rotation=rot)
 
         # Update existing metadata tags
         self._update_existing_tags_display()
 
         # Refresh tag chips
         self._refresh_tag_display(path)
+        self._check_write_button_state()
 
-    def _on_translated_view_toggled(self, in_categories: bool):
-        """Toggle whether translated tags appear in categories or in a separate section below."""
-        self.show_translated_in_categories = in_categories
-        self.config["show_translated_in_categories"] = in_categories
+    def _on_translated_view_changed(self):
+        """Update where translated tags appear (in categories, below, or both)."""
+        mode = self.translated_mode_combo.currentData() or "in_categories"
+        self.translated_display_mode = mode
+        self.config["translated_display_mode"] = mode
         self._save_config()
+        self._refresh_manual_tag_completer()
         if self.selected_path:
+            self._update_existing_tags_display()
             self._refresh_tag_display(self.selected_path)
+
+    def _clear_clip_chips(self):
+        if not hasattr(self, "clip_chips_layout"):
+            return
+        while self.clip_chips_layout.count():
+            item = self.clip_chips_layout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+        self.clip_chips_widget.setVisible(False)
+
+    def _populate_clip_chips(self, clip_details: list, clip_tags: dict, skipped_info: list = None) -> bool:
+        self._clear_clip_chips()
+        adv_enabled = getattr(self, "advanced_tags_enabled", True)
+        if clip_details:
+            clip_details = [d for d in clip_details if adv_enabled or not d.get("advanced", False)]
+        if not clip_details and not clip_tags and not skipped_info:
+            return False
+
+        hdr = QLabel("🎯 CLIP:")
+        hdr.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 700; background: transparent; padding: 2px 2px 2px 0;")
+        self.clip_chips_layout.addWidget(hdr)
+
+        if clip_details:
+            for d in clip_details:
+                name = d.get("name", "CLIP")
+                trig = ", ".join(format_tag(t) for t in d.get("matched_triggers", [])) or "Always"
+                th_pct = int(d.get("threshold", 0.65) * 100)
+                winner = d.get("winner")
+                scores = d.get("scores", [])
+
+                if winner:
+                    label_txt = f"{format_tag(winner[0])} ({winner[1]*100:.1f}%)"
+                    fg, bg, border = "#3fb950", "rgba(63, 185, 80, 0.14)", "#2ea043"
+                elif d.get("gate_failed"):
+                    gs = (d.get("gate_score") or 0.0) * 100.0
+                    label_txt = f"{name} ({gs:.1f}%)"
+                    fg, bg, border = "#f0883e", "rgba(240, 136, 62, 0.12)", "#d29922"
+                else:
+                    real_scores = [(t, s) for t, s in scores if t != "(no tag)"]
+                    if real_scores:
+                        best_t, best_s = real_scores[0]
+                        label_txt = f"{format_tag(best_t)} ({best_s*100:.1f}%)"
+                    elif scores:
+                        label_txt = f"{name} ({scores[0][1]*100:.1f}%)"
+                    else:
+                        label_txt = name
+                    fg, bg, border = "#f0883e", "rgba(240, 136, 62, 0.12)", "#9e6a03"
+
+                tip_lines = [f"<b>{name}</b>", f"Triggered by: {trig}"]
+                if d.get("gate_failed"):
+                    gs = (d.get("gate_score") or 0.0) * 100.0
+                    tip_lines.append(f"Pre-Check Gate: ✗ Failed ({gs:.1f}% &lt; {th_pct}%)")
+                else:
+                    if d.get("gate_score") is not None:
+                        tip_lines.append(f"Pre-Check Gate: ✓ Passed ({d['gate_score']*100:.1f}%)")
+                    for t, s in scores:
+                        mark = "✓ " if (winner and winner[0] == t) else ""
+                        tip_lines.append(f"• {mark}{format_tag(t)}: {s*100:.1f}%")
+                    if d.get("replace_tags"):
+                        tip_lines.append(f"Replaced: {', '.join(format_tag(rt) for rt in d['replace_tags'])}")
+                    tip_lines.append(f"Threshold: {th_pct}%")
+
+                chip = QLabel(label_txt)
+                chip.setToolTip("<br>".join(tip_lines))
+                chip.setStyleSheet(
+                    f"QLabel {{ color: {fg}; background-color: {bg}; border: 1px solid {border}; "
+                    f"border-radius: 10px; padding: 2px 8px; font-size: 11px; font-weight: 600; }}"
+                )
+                self.clip_chips_layout.addWidget(chip)
+        else:
+            for t, s in clip_tags.items():
+                chip = QLabel(f"{format_tag(t)} ({s*100:.1f}%)")
+                chip.setStyleSheet(
+                    "QLabel { color: #3fb950; background-color: rgba(63, 185, 80, 0.14); "
+                    "border: 1px solid #2ea043; border-radius: 10px; padding: 2px 8px; font-size: 11px; font-weight: 600; }"
+                )
+                self.clip_chips_layout.addWidget(chip)
+
+        if skipped_info:
+            tip_lines = ["<b>Skipped CLIP Rules:</b>"]
+            for gname, reason in skipped_info:
+                tip_lines.append(f"• <b>{gname}</b> — {reason}")
+            skip_chip = QLabel(f"ⓘ {len(skipped_info)} skipped")
+            skip_chip.setToolTip("<br>".join(tip_lines))
+            skip_chip.setStyleSheet(
+                "QLabel { color: #8b949e; background-color: rgba(139, 148, 158, 0.10); "
+                "border: 1px solid #30363d; border-radius: 10px; padding: 2px 8px; font-size: 11px; }"
+            )
+            self.clip_chips_layout.addWidget(skip_chip)
+
+        self.clip_chips_widget.setVisible(True)
+        return True
 
     def _refresh_tag_display(self, path: str):
         # Clear existing tag chips
@@ -4465,29 +7051,51 @@ class AutoPhotoTaggerApp(QMainWindow):
                 widget.deleteLater()
 
         result = self.results.get(path)
-        if not result:
+        manual_list = self.manual_tags.get(path, [])
+        if not result and not manual_list:
             no_tags = QLabel("Click '⚡ Analyze Batch' to detect tags for this image")
             no_tags.setStyleSheet("color: #6e7681; font-style: italic; padding: 10px 0;")
             self.tags_vlayout.addWidget(no_tags)
             self.rating_label.setText("")
+            self._clear_clip_chips()
             self.rating_card.setVisible(False)
             return
 
-        if "error" in result:
+        if result and "error" in result:
             err_lbl = QLabel(f"Inference error: {result['error']}")
             err_lbl.setStyleSheet("color: #f85149; font-weight: bold; padding: 10px 0;")
             self.tags_vlayout.addWidget(err_lbl)
             self.rating_label.setText("")
+            self._clear_clip_chips()
             self.rating_card.setVisible(False)
             return
 
-        # Rating / Caption banner card
-        caption = result.get("caption", "").strip()
-        ratings = result.get("rating", {})
+        # Rating / Caption / CLIP Banner Card
+        caption = result.get("caption", "").strip() if result else ""
+        ratings = result.get("rating", {}) if result else {}
+        clip_tags = result.get("clip_tags", {}) if result else {}
+        clip_details = result.get("clip_details", []) if result else []
+        skipped_info = []
+        if result and self.custom_attributes.get("enabled", False):
+            raw_for_clip = result.get("all_tags", [])
+            det_for_clip = {normalize_tag(t) for t in raw_for_clip}
+            proc_existing = self.processed_tags.get(path)
+            if proc_existing:
+                det_for_clip.update(normalize_tag(t) for t in proc_existing.get("final_tags", []))
+            ran_names = {d.get("name", "") for d in clip_details}
+            skipped_info = ClipAttributeEngine.explain_skipped_groups(
+                self.custom_attributes.get("groups", []),
+                det_for_clip,
+                include_advanced=getattr(self, "advanced_tags_enabled", True),
+                ran_names=ran_names,
+            )
+        has_clip = self._populate_clip_chips(clip_details, clip_tags, skipped_info=skipped_info)
+
         if caption:
             self.rating_label.setText(
                 f"<span style='color: #58a6ff;'><b>💬 Caption:</b></span> &nbsp;<span style='color: #e6edf3; font-style: italic;'>\"{caption}\"</span>"
             )
+            self.rating_label.setVisible(True)
             self.rating_card.setVisible(True)
         elif ratings:
             parts = [
@@ -4495,17 +7103,23 @@ class AutoPhotoTaggerApp(QMainWindow):
                 f"<b style='color: {'#3fb950' if k == 'general' and v > 0.5 else '#f0883e' if v > 0.2 else '#e6edf3'}; font-family: Consolas;'>{v*100:.1f}%</b>"
                 for k, v in ratings.items()
             ]
-            self.rating_label.setText(
-                "<span style='color: #58a6ff;'><b>🛡️ Safety Ratings:</b></span> &nbsp;&nbsp;" + " &nbsp;•&nbsp; ".join(parts)
-            )
+            self.rating_label.setText("<span style='color: #58a6ff;'><b>🛡️ Safety Ratings:</b></span> &nbsp;&nbsp;" + " &nbsp;•&nbsp; ".join(parts))
+            self.rating_label.setVisible(True)
+            self.rating_card.setVisible(True)
+        elif has_clip:
+            self.rating_label.setText("")
+            self.rating_label.setVisible(False)
             self.rating_card.setVisible(True)
         else:
             self.rating_label.setText("")
+            self.rating_label.setVisible(False)
             self.rating_card.setVisible(False)
 
         # Ensure processed tags are present
-        if path not in self.processed_tags and "all_tags" in result:
-            self.processed_tags[path] = self.tag_library.process_tags(result["all_tags"])
+        if result and path not in self.processed_tags and "all_tags" in result:
+            self.processed_tags[path] = self.tag_library.process_tags(
+                result["all_tags"], include_advanced=getattr(self, "advanced_tags_enabled", True)
+            )
 
         processed = self.processed_tags.get(path, {})
         skipped = self.skipped_tags.get(path, set())
@@ -4521,16 +7135,60 @@ class AutoPhotoTaggerApp(QMainWindow):
             translated = [(orig, final) for orig, final in translated if not self.tag_library.is_advanced(final)]
             pending = [t for t in pending if not self.tag_library.is_advanced(t)]
 
-        # Translation alias mapping: {normalized(final_tag): original_raw_tag}
+        # Translation alias mapping: {normalized(final_tag): [original_raw_tag, ...]}
         trans_map = {}
         for orig, final in translated:
-            trans_map[normalize_tag(final)] = orig
+            trans_map.setdefault(normalize_tag(final), []).append(orig)
+        rule_added = processed.get("rule_added", {})
 
         # Existing metadata tags on this image (for matching detection)
         existing_raw = self._get_existing_tags(path)
         existing_set = {normalize_tag(t) for t in existing_raw}
 
-        in_categories = getattr(self, "show_translated_in_categories", True)
+        trans_mode = getattr(self, "translated_display_mode", "in_categories")
+        in_categories = trans_mode in ("in_categories", "both")
+        show_below = trans_mode in ("below", "both")
+
+        # 0. Manually Added Tags Section (if any)
+        if manual_list:
+            manual_section = QWidget()
+            manual_sec_layout = QVBoxLayout(manual_section)
+            manual_sec_layout.setContentsMargins(0, 2, 0, 6)
+            manual_sec_layout.setSpacing(4)
+
+            m_header = QLabel(
+                f"<span style='color: #3fb950; font-size: 12px;'><b>➕ Manually Added</b></span> "
+                f"<span style='color: #8b949e; font-size: 11px;'>({len(manual_list)} — left-click to remove)</span>"
+            )
+            m_header.setStyleSheet("background: transparent; padding: 2px 0;")
+            manual_sec_layout.addWidget(m_header)
+
+            m_chips = FlowContainer(margin=2, spacing=5)
+            for mt in manual_list:
+                norm_mt = normalize_tag(mt)
+                status_mt, _, _ = self.tag_library.get_status(mt)
+                is_match_mt = norm_mt in existing_set
+                is_adv_mt = adv_enabled and self.tag_library.is_advanced(mt)
+                chip = TagChip(
+                    tag=mt,
+                    category_type="approved",
+                    is_skipped=False,
+                    display_text=format_tag(mt),
+                    source_raw_tag=mt,
+                    is_existing_match=is_match_mt,
+                    is_advanced=is_adv_mt,
+                )
+                chip.setToolTip(
+                    f"Manually added tag: '{format_tag(mt)}' ({'in library' if status_mt == 'approved' else 'custom / non-library'}).\n"
+                    f"• Left-click: remove\n• Right-click: library options"
+                    + self._build_tag_details_tooltip(mt, mt)
+                )
+                chip.toggled.connect(lambda _, t_name=mt: self._remove_manual_tag(t_name, path))
+                chip.menu_requested.connect(lambda raw, canon, cat_type, pos: self._show_tag_context_menu(raw, canon, cat_type, pos, path))
+                m_chips.addWidget(chip)
+
+            manual_sec_layout.addWidget(m_chips)
+            self.tags_vlayout.addWidget(manual_section)
 
         # 1. Approved & Translated Tags Grouped by Category
         if approved:
@@ -4561,14 +7219,26 @@ class AutoPhotoTaggerApp(QMainWindow):
                     is_skp = norm in skipped
                     is_adv = adv_enabled and self.tag_library.is_advanced(t)
                     if in_categories and norm in trans_map:
-                        orig = trans_map[norm]
-                        is_match = (norm in existing_set) or (normalize_tag(orig) in existing_set)
+                        orig_list = trans_map[norm]
+                        orig = orig_list[0]
+                        is_match = (norm in existing_set) or any(normalize_tag(o) in existing_set for o in orig_list)
                         chip = TagChip(
                             tag=t,
                             category_type="translated",
                             is_skipped=is_skp,
-                            display_text=f"{format_tag(orig)} → {format_tag(t)}",
+                            display_text=format_tag(t),
                             source_raw_tag=orig,
+                            is_existing_match=is_match,
+                            is_advanced=is_adv,
+                        )
+                    elif in_categories and norm in rule_added:
+                        is_match = norm in existing_set
+                        chip = TagChip(
+                            tag=t,
+                            category_type="translated",
+                            is_skipped=is_skp,
+                            display_text=format_tag(t),
+                            source_raw_tag=t,
                             is_existing_match=is_match,
                             is_advanced=is_adv,
                         )
@@ -4586,13 +7256,26 @@ class AutoPhotoTaggerApp(QMainWindow):
                     chip.toggled.connect(lambda _, t_name=t: self._toggle_tag_skip(t_name, path))
                     chip.aliased.connect(lambda t_name, pos: self._alias_tag(t_name, pos, path))
                     chip.menu_requested.connect(lambda raw, canon, cat_type, pos: self._show_tag_context_menu(raw, canon, cat_type, pos, path))
+                    if norm in rule_added:
+                        when_txt = " + ".join(format_tag(w) for w in rule_added[norm])
+                        chip.setToolTip(f"{chip.toolTip()}\n• 🔗 Added by tag rule: {when_txt} → {format_tag(t)}")
+                    if norm in clip_tags:
+                        chip.setToolTip(f"{chip.toolTip()}\n• 🎯 Detected by CLIP ({clip_tags[norm]*100:.1f}%)")
+                    extra_tip = self._build_tag_details_tooltip(
+                        trans_map[norm][0] if (in_categories and norm in trans_map) else t, t
+                    )
+                    if in_categories and norm in trans_map and len(trans_map[norm]) > 1:
+                        all_orig = ", ".join(f"'{format_tag(o)}'" for o in trans_map[norm])
+                        extra_tip += f"\n• All translated aliases: {all_orig}"
+                    if extra_tip:
+                        chip.setToolTip(f"{chip.toolTip()}{extra_tip}")
                     chip_container.addWidget(chip)
 
                 cat_layout.addWidget(chip_container)
                 self.tags_vlayout.addWidget(cat_section)
 
-        # 2. Dedicated Translated Tags Section (when "In Categories" is unchecked)
-        if not in_categories and translated:
+        # 2. Dedicated Translated Tags Section (when "Below Categories" or "Both" is selected)
+        if show_below and translated:
             n_trans_active = sum(1 for orig, final in translated if normalize_tag(final) not in skipped)
             trans_section = QWidget()
             trans_layout = QVBoxLayout(trans_section)
@@ -4600,7 +7283,7 @@ class AutoPhotoTaggerApp(QMainWindow):
             trans_layout.setSpacing(4)
 
             header = QLabel(
-                f"<span style='color: #58a6ff; font-size: 12px;'><b>⇄ Translated Tags</b></span> "
+                f"<span style='color: #bc8cff; font-size: 12px;'><b>⇄ Translated Tags</b></span> "
                 f"<span style='color: #8b949e; font-size: 11px;'>({n_trans_active}/{len(translated)}) — mapped via aliases</span>"
             )
             header.setStyleSheet("background: transparent; padding: 2px 0;")
@@ -4624,10 +7307,58 @@ class AutoPhotoTaggerApp(QMainWindow):
                 chip.toggled.connect(lambda _, t_name=final: self._toggle_tag_skip(t_name, path))
                 chip.aliased.connect(lambda t_name, pos: self._alias_tag(t_name, pos, path))
                 chip.menu_requested.connect(lambda raw, canon, cat_type, pos: self._show_tag_context_menu(raw, canon, cat_type, pos, path))
+                extra_tip = self._build_tag_details_tooltip(orig, final)
+                if extra_tip:
+                    chip.setToolTip(f"{chip.toolTip()}{extra_tip}")
                 chip_container.addWidget(chip)
 
             trans_layout.addWidget(chip_container)
             self.tags_vlayout.addWidget(trans_section)
+
+        # 2b. Dedicated Tag Rules Applied Section (when "Below Categories" or "Both" is selected)
+        if show_below and rule_added:
+            visible_rules = [
+                (target, when_list) for target, when_list in rule_added.items()
+                if adv_enabled or not self.tag_library.is_advanced(target)
+            ]
+            if visible_rules:
+                n_rule_active = sum(1 for target, _ in visible_rules if normalize_tag(target) not in skipped)
+                rule_section = QWidget()
+                rule_layout = QVBoxLayout(rule_section)
+                rule_layout.setContentsMargins(0, 4, 0, 6)
+                rule_layout.setSpacing(4)
+
+                r_header = QLabel(
+                    f"<span style='color: #bc8cff; font-size: 12px;'><b>🔗 Tag Rules Applied</b></span> "
+                    f"<span style='color: #8b949e; font-size: 11px;'>({n_rule_active}/{len(visible_rules)}) — added via tag rules</span>"
+                )
+                r_header.setStyleSheet("background: transparent; padding: 2px 0;")
+                rule_layout.addWidget(r_header)
+
+                r_chips = FlowContainer(margin=2, spacing=5)
+                for target, when_list in visible_rules:
+                    norm = normalize_tag(target)
+                    is_skp = norm in skipped
+                    is_match = norm in existing_set
+                    is_adv = adv_enabled and self.tag_library.is_advanced(target)
+                    when_txt = " + ".join(format_tag(w) for w in when_list)
+                    chip = TagChip(
+                        tag=target,
+                        category_type="translated",
+                        is_skipped=is_skp,
+                        display_text=f"{when_txt} → {format_tag(target)}",
+                        source_raw_tag=target,
+                        is_existing_match=is_match,
+                        is_advanced=is_adv,
+                    )
+                    chip.setToolTip(f"{chip.toolTip()}\n• 🔗 Added by tag rule: {when_txt} → {format_tag(target)}")
+                    chip.toggled.connect(lambda _, t_name=target: self._toggle_tag_skip(t_name, path))
+                    chip.aliased.connect(lambda t_name, pos: self._alias_tag(t_name, pos, path))
+                    chip.menu_requested.connect(lambda raw, canon, cat_type, pos: self._show_tag_context_menu(raw, canon, cat_type, pos, path))
+                    r_chips.addWidget(chip)
+
+                rule_layout.addWidget(r_chips)
+                self.tags_vlayout.addWidget(rule_section)
 
         # 3. Pending Tags
         if pending:
@@ -4673,17 +7404,47 @@ class AutoPhotoTaggerApp(QMainWindow):
             empty_lbl.setStyleSheet("color: #8b949e; font-style: italic; padding: 10px 0;")
             self.tags_vlayout.addWidget(empty_lbl)
 
-        # 5. Blocked Tags Summary (if any)
+        # 5. Blocked Tags (greyed out, interactable to unblock/enable)
         if blocked:
-            n_blocked = len(blocked)
-            preview = ", ".join(format_tag(t) for t in blocked[:8])
-            if n_blocked > 8:
-                preview += f" ... +{n_blocked - 8} more"
-            b_lbl = QLabel(f"<span style='color: #da3633;'>✗ Blocked ({n_blocked}):</span> <span style='color: #6e7681;'>{preview}</span>")
-            b_lbl.setStyleSheet("font-size: 11px; margin-top: 10px;")
-            self.tags_vlayout.addWidget(b_lbl)
+            b_section = QWidget()
+            b_layout = QVBoxLayout(b_section)
+            b_layout.setContentsMargins(0, 8, 0, 4)
+            b_layout.setSpacing(4)
+
+            b_header = QLabel(
+                f"<span style='color: #da3633; font-size: 12px;'><b>✗ Blocked</b></span> "
+                f"<span style='color: #8b949e; font-size: 11px;'>({len(blocked)} — left-click to unblock &amp; enable)</span>"
+            )
+            b_header.setStyleSheet("background: transparent; padding: 2px 0;")
+            b_layout.addWidget(b_header)
+
+            b_chips = FlowContainer(margin=2, spacing=5)
+            for bt in blocked:
+                chip = TagChip(
+                    tag=bt,
+                    category_type="approved",
+                    is_skipped=True,
+                    display_text=format_tag(bt),
+                    source_raw_tag=bt,
+                )
+                chip.setToolTip(
+                    f"Blocked tag: '{format_tag(bt)}'\n"
+                    f"• Left-click: unblock & approve into a category\n"
+                    f"• Right-click: library options"
+                )
+                chip.toggled.connect(lambda _, t_name=bt: self._unblock_and_approve_tag(t_name, QCursor.pos(), path))
+                chip.menu_requested.connect(lambda raw, canon, cat_type, pos: self._show_tag_context_menu(raw, canon, cat_type, pos, path))
+                b_chips.addWidget(chip)
+
+            b_layout.addWidget(b_chips)
+            self.tags_vlayout.addWidget(b_section)
 
         self.tags_vlayout.addStretch()
+
+    def _unblock_and_approve_tag(self, tag: str, global_pos: QPoint, path: str):
+        self.tag_library.unblock_tag(tag)
+        self._approve_pending_tag(tag, global_pos, path)
+        self._on_library_modified()
 
     def _toggle_tag_skip(self, tag: str, path: str):
         norm = normalize_tag(tag)
@@ -4697,6 +7458,7 @@ class AutoPhotoTaggerApp(QMainWindow):
 
         self._refresh_tag_display(path)
         self._update_existing_tags_display()
+        self._refresh_list_item_for_path(path)
         self._check_write_button_state()
 
     def _approve_pending_tag(self, tag: str, global_pos: QPoint, path: str):
@@ -4724,9 +7486,16 @@ class AutoPhotoTaggerApp(QMainWindow):
         )
         if dialog.exec() and dialog.result_parent_tag:
             target = dialog.result_parent_tag
-            self.tag_library.add_alias(target, tag)
-            self._on_library_modified()
-            self.status_label.setText(f"Aliased '{format_tag(tag)}' → '{format_tag(target)}' ✓")
+            if dialog.keep_original:
+                cat = self.tag_library.get_tag_category(tag) or self.tag_library.get_tag_category(target) or "General"
+                self.tag_library.approve_tag(tag, cat)
+                self.tag_library.add_rule([tag], [target])
+                self._on_library_modified()
+                self.status_label.setText(f"Linked '{format_tag(tag)}' → + '{format_tag(target)}' (keeping both) ✓")
+            else:
+                self.tag_library.add_alias(target, tag)
+                self._on_library_modified()
+                self.status_label.setText(f"Aliased '{format_tag(tag)}' → '{format_tag(target)}' ✓")
 
     def _alias_pending_tag(self, tag: str, global_pos: QPoint, path: str):
         self._alias_tag(tag, global_pos, path)
@@ -4734,6 +7503,72 @@ class AutoPhotoTaggerApp(QMainWindow):
     def _block_pending_tag(self, tag: str, path: str):
         self.tag_library.block_tag(tag)
         self._on_library_modified()
+
+    def _build_tag_details_tooltip(self, raw_tag: str, canonical_tag: str) -> str:
+        """Build extra tooltip lines showing library category, aliases, tag rules, and CLIP attribute links."""
+        lines = []
+        canon_norm = normalize_tag(canonical_tag)
+        raw_norm = normalize_tag(raw_tag)
+        cat = self.tag_library.get_tag_category(canon_norm)
+        if cat:
+            lines.append(f"• Category: {cat}")
+            aliases = self.tag_library.approved.get(cat, {}).get(canon_norm, [])
+            if not aliases:
+                for k, v in self.tag_library.approved.get(cat, {}).items():
+                    if normalize_tag(k) == canon_norm:
+                        aliases = v
+                        break
+            if aliases:
+                preview = ", ".join(format_tag(a) for a in aliases[:8])
+                if len(aliases) > 8:
+                    preview += f" (+{len(aliases) - 8} more)"
+                lines.append(f"• Aliases: {preview}")
+        if raw_norm != canon_norm:
+            lines.append(f"• Translated from alias: '{format_tag(raw_tag)}'")
+
+        adv_enabled = getattr(self, "advanced_tags_enabled", True)
+        for rule in self.tag_library.get_rules():
+            if not adv_enabled and rule.get("advanced", False):
+                continue
+            when_list = [normalize_tag(w) for w in rule.get("when", [])]
+            add_list = [normalize_tag(a) for a in rule.get("add", [])]
+            if canon_norm in when_list or canon_norm in add_list:
+                w_txt = " + ".join(format_tag(w) for w in when_list)
+                a_txt = ", ".join(format_tag(a) for a in add_list)
+                role = "Triggers rule" if canon_norm in when_list else "Added by rule"
+                lines.append(f"• 🔗 {role}: {w_txt} → {a_txt}")
+
+        for grp in (self.custom_attributes or {}).get("groups", []):
+            if not grp.get("enabled", True):
+                continue
+            if not adv_enabled and grp.get("advanced", False):
+                continue
+            gname = grp.get("name", "CLIP")
+            raw_when = grp.get("when_tags", [])
+            flat_when = []
+            for item in raw_when:
+                if isinstance(item, (list, tuple)):
+                    flat_when.extend(normalize_tag(x) for x in item if isinstance(x, str))
+                elif isinstance(item, str):
+                    flat_when.append(normalize_tag(item))
+            excl = {normalize_tag(x) for x in grp.get("exclude_tags", []) if isinstance(x, str)}
+            opt_tags = {normalize_tag(o.get("tag", "")) for o in grp.get("options", []) if isinstance(o, dict) and o.get("tag")}
+            roles = []
+            if canon_norm in flat_when:
+                roles.append("triggers")
+            if canon_norm in excl:
+                roles.append("NOR-skips")
+            if canon_norm in opt_tags:
+                roles.append("output option")
+            if roles:
+                lines.append(f"• 🎯 CLIP '{gname}': {', '.join(roles)}")
+
+        return ("\n" + "\n".join(lines)) if lines else ""
+
+    def _view_tag_in_library(self, tag_name: str):
+        if self.content_stack.currentIndex() != 1:
+            self._toggle_view()
+        self.library_manager.focus_tag(tag_name)
 
     def _show_tag_context_menu(self, raw_tag: str, canonical_tag: str, category_type: str, global_pos: QPoint, path: str = None):
         """Show small context menu on tag chip: Set as alias, Block Tag, Change Category."""
@@ -4756,7 +7591,12 @@ class AutoPhotoTaggerApp(QMainWindow):
             }
         """)
 
+        add_new_act = None
+        if self.tag_library.get_status(raw_tag)[0] == "pending":
+            add_new_act = menu.addAction("➕ Add as New Tag")
+        view_lib_act = menu.addAction("🔍 View Tag in Library")
         alias_act = menu.addAction("🔗 Set as alias")
+        add_rule_act = menu.addAction("🧩 Add Tag Rule...")
         make_tag_act = None
         if category_type == "translated" and normalize_tag(raw_tag) != normalize_tag(canonical_tag):
             make_tag_act = menu.addAction(f"🏷️ Make Tag ('{format_tag(raw_tag)}')")
@@ -4769,8 +7609,20 @@ class AutoPhotoTaggerApp(QMainWindow):
         if not action:
             return
 
-        if action == alias_act:
+        if add_new_act and action == add_new_act:
+            self._approve_pending_tag(raw_tag, global_pos, path)
+        elif action == view_lib_act:
+            self._view_tag_in_library(canonical_tag or raw_tag)
+        elif action == alias_act:
             self._alias_tag(raw_tag, global_pos, path)
+        elif action == add_rule_act:
+            dlg = TagRuleDialog(self, self.tag_library, initial_when_tag=canonical_tag)
+            if dlg.exec() and dlg.result_when and dlg.result_add:
+                self.tag_library.add_rule(dlg.result_when, dlg.result_add, advanced=dlg.result_advanced)
+                self._on_library_modified()
+                when_txt = " + ".join(format_tag(w) for w in dlg.result_when)
+                add_txt = ", ".join(format_tag(a) for a in dlg.result_add)
+                self.status_label.setText(f"Added rule: {when_txt} → +{add_txt} ✓")
         elif make_tag_act and action == make_tag_act:
             cats = sorted(self.tag_library.approved.keys()) or ["General"]
             popup = CategoryPickerPopup(
@@ -4833,51 +7685,129 @@ class AutoPhotoTaggerApp(QMainWindow):
 
     def _on_library_modified(self):
         """Reprocess all image tags through updated libraries and refresh."""
+        self.custom_attributes = load_custom_attributes()
+        if hasattr(self, "run_clip_chk"):
+            self.run_clip_chk.blockSignals(True)
+            self.run_clip_chk.setChecked(self.custom_attributes.get("enabled", True))
+            self.run_clip_chk.blockSignals(False)
         for p, res in self.results.items():
             if "error" not in res and "all_tags" in res:
-                self.processed_tags[p] = self.tag_library.process_tags(res["all_tags"])
+                self.processed_tags[p] = self.tag_library.process_tags(
+                    res["all_tags"], include_advanced=getattr(self, "advanced_tags_enabled", True)
+                )
 
+        self._refresh_manual_tag_completer()
         if self.selected_path:
+            self._update_existing_tags_display()
             self._refresh_tag_display(self.selected_path)
 
-        # Update badges on image list
+        # Update badges on image list (batch updates to avoid per-item repaints)
         adv_enabled = getattr(self, "advanced_tags_enabled", True)
         pending_img_count = 0
         adv_img_count = 0
-        for i in range(self.image_list.count()):
-            item = self.image_list.item(i)
-            p = item.data(Qt.ItemDataRole.UserRole)
-            self._update_image_list_item(item, p)
-            proc = self.processed_tags.get(p, {})
-            pend_list = proc.get("pending", [])
-            if not adv_enabled:
-                pend_list = [t for t in pend_list if not self.tag_library.is_advanced(t)]
-            if len(pend_list) > 0:
-                pending_img_count += 1
-            if adv_enabled and len(proc.get("advanced", [])) > 0:
-                adv_img_count += 1
+        self.image_list.setUpdatesEnabled(False)
+        try:
+            for i in range(self.image_list.count()):
+                item = self.image_list.item(i)
+                p = item.data(Qt.ItemDataRole.UserRole)
+                self._update_image_list_item(item, p)
+                proc = self.processed_tags.get(p, {})
+                pend_list = proc.get("pending", [])
+                if not adv_enabled:
+                    pend_list = [t for t in pend_list if not self.tag_library.is_advanced(t)]
+                if len(pend_list) > 0:
+                    pending_img_count += 1
+                if adv_enabled and len(proc.get("advanced", [])) > 0:
+                    adv_img_count += 1
 
-        total = len(self.image_paths)
-        if total > 0:
-            badges = []
-            if pending_img_count > 0:
-                badges.append(f"<span style='color: #f0883e; font-weight: bold;'>[⚠️ {pending_img_count} pending]</span>")
-            if adv_enabled and adv_img_count > 0:
-                badges.append(f"<span style='color: #f85149; font-weight: bold;'>[◆ {adv_img_count} adv]</span>")
+            total = len(self.image_paths)
+            if total > 0:
+                badges = []
+                if pending_img_count > 0:
+                    badges.append(f"<span style='color: #f0883e; font-weight: bold;'>[⚠️ {pending_img_count} pending]</span>")
+                if adv_enabled and adv_img_count > 0:
+                    badges.append(f"<span style='color: #f85149; font-weight: bold;'>[◆ {adv_img_count} adv]</span>")
 
-            if badges:
-                self.image_count_label.setText(f"{total} images &nbsp;" + " ".join(badges))
-            else:
-                self.image_count_label.setText(f"{total} images")
+                if badges:
+                    self.image_count_label.setText(f"{total} images &nbsp;" + " ".join(badges))
+                else:
+                    self.image_count_label.setText(f"{total} images")
 
-            if hasattr(self, "filter_pending_btn"):
-                self.filter_pending_btn.setText(f"⚠️ Pending ({pending_img_count})")
-            if hasattr(self, "filter_advanced_btn"):
-                self.filter_advanced_btn.setText(f"◆ Adv ({adv_img_count})")
+                if hasattr(self, "filter_pending_btn"):
+                    self.filter_pending_btn.setText(f"⚠️ Pending ({pending_img_count})")
+                if hasattr(self, "filter_advanced_btn"):
+                    self.filter_advanced_btn.setText(f"◆ Adv ({adv_img_count})")
 
-        self._apply_list_filters()
+            self._apply_list_filters()
+        finally:
+            self.image_list.setUpdatesEnabled(True)
 
     # ── Single & Batch Analysis (GPU Accelerated) ────────────────────────────
+
+    def _open_containing_folder(self):
+        if not self.selected_path or not os.path.exists(self.selected_path):
+            return
+        import subprocess
+        norm_p = os.path.normpath(self.selected_path)
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", "/select,", norm_p])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", norm_p])
+        else:
+            subprocess.Popen(["xdg-open", str(Path(norm_p).parent)])
+
+    def _transform_current_image(self, rot_delta: int = 0, flip_h: bool = False):
+        """Rotate or flip the current image file on disk while preserving its original modified date."""
+        if not self.selected_path or not os.path.exists(self.selected_path):
+            return
+        path = self.selected_path
+        try:
+            st = os.stat(path)
+            orig_atime, orig_mtime = st.st_atime, st.st_mtime
+
+            with Image.open(path) as raw_im:
+                exif_bytes = raw_im.info.get("exif")
+                icc_profile = raw_im.info.get("icc_profile")
+                orig_format = raw_im.format or "JPEG"
+                im = ImageOps.exif_transpose(raw_im)
+                im = (im if im is not None else raw_im).copy()
+
+            if rot_delta % 360 != 0:
+                im = im.rotate(-(rot_delta % 360), expand=True)
+            if flip_h:
+                im = ImageOps.mirror(im)
+
+            save_kwargs = {}
+            fmt = orig_format.upper()
+            if fmt in ("JPEG", "JPG"):
+                if im.mode not in ("RGB", "L"):
+                    im = im.convert("RGB")
+                save_kwargs["quality"] = 95
+                save_kwargs["subsampling"] = 0
+                if exif_bytes:
+                    save_kwargs["exif"] = exif_bytes
+            if icc_profile:
+                save_kwargs["icc_profile"] = icc_profile
+
+            im.save(path, format=orig_format, **save_kwargs)
+            if self.metadata_handler:
+                try:
+                    self.metadata_handler.reset_orientation(path)
+                except Exception:
+                    pass
+
+            # Restore original file accessed & modified timestamps
+            os.utime(path, (orig_atime, orig_mtime))
+
+            if hasattr(self, "image_rotations"):
+                self.image_rotations.pop(path, None)
+            self.preview_widget.set_image(path)
+            self.thumbnail_cache.pop(path, None)
+            self._refresh_list_item_for_path(path)
+            action_txt = "Flipped horizontally" if flip_h else ("Rotated 90° left" if rot_delta < 0 else "Rotated 90° right")
+            self.status_label.setText(f"{action_txt} & saved {Path(path).name} (modified date preserved) ✓")
+        except Exception as e:
+            QMessageBox.critical(self, "Transform Error", f"Failed to save transformed image:\n\n{e}")
 
     def _start_single_analysis(self):
         """Run AI inference on only the currently selected/viewed image."""
@@ -4888,12 +7818,25 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.is_processing = True
         self.analyze_btn.setEnabled(False)
         self.quick_analyze_btn.setEnabled(False)
+        self.quick_write_btn.setEnabled(False)
+        if hasattr(self, "manual_tag_input"):
+            self.manual_tag_input.setEnabled(False)
+            self.add_manual_tag_btn.setEnabled(False)
         self.folder_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
         self.status_label.setText(f"Analyzing {Path(path).name} on GPU...")
 
-        self.worker = BatchAnalyzeWorker(self.engine, [path], batch_size=1)
+        self.worker = BatchAnalyzeWorker(
+            self.engine,
+            [path],
+            batch_size=1,
+            clip_engine=self.clip_engine,
+            custom_attrs=self.custom_attributes,
+            tag_library=self.tag_library,
+            include_advanced=getattr(self, "advanced_tags_enabled", True),
+            rotations=getattr(self, "image_rotations", {}),
+        )
         self.worker.progress.connect(self._on_analysis_progress)
         self.worker.finished.connect(self._on_analysis_finished)
         self.worker.error.connect(self._on_analysis_error)
@@ -4927,12 +7870,25 @@ class AutoPhotoTaggerApp(QMainWindow):
         self.is_processing = True
         self.analyze_btn.setEnabled(False)
         self.quick_analyze_btn.setEnabled(False)
+        self.quick_write_btn.setEnabled(False)
+        if hasattr(self, "manual_tag_input"):
+            self.manual_tag_input.setEnabled(False)
+            self.add_manual_tag_btn.setEnabled(False)
         self.folder_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
         self.status_label.setText(f"Starting analysis on {len(paths_to_analyze)} image(s)...")
 
-        self.worker = BatchAnalyzeWorker(self.engine, paths_to_analyze, batch_size=16)
+        self.worker = BatchAnalyzeWorker(
+            self.engine,
+            paths_to_analyze,
+            batch_size=16,
+            clip_engine=self.clip_engine,
+            custom_attrs=self.custom_attributes,
+            tag_library=self.tag_library,
+            include_advanced=getattr(self, "advanced_tags_enabled", True),
+            rotations=getattr(self, "image_rotations", {}),
+        )
         self.worker.progress.connect(self._on_analysis_progress)
         self.worker.finished.connect(self._on_analysis_finished)
         self.worker.error.connect(self._on_analysis_error)
@@ -4977,47 +7933,65 @@ class AutoPhotoTaggerApp(QMainWindow):
     # ── Batch Exif Metadata Write (High Speed) ───────────────────────────────
 
     def _start_batch_write(self):
+        """Write active tags to all checked images in the list."""
+        checked_paths = []
+        for i in range(self.image_list.count()):
+            item = self.image_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                checked_paths.append(item.data(Qt.ItemDataRole.UserRole))
+        self._start_write_for_paths(checked_paths)
+
+    def _start_single_write(self):
+        """Write active tags to only the currently viewed image."""
+        if not self.selected_path:
+            return
+        self._start_write_for_paths([self.selected_path])
+
+    def _start_write_for_paths(self, paths: list):
         if not self.metadata_handler:
             self._setup_exiftool(then_write=True)
             return
 
         tag_map = {}
-        for i in range(self.image_list.count()):
-            item = self.image_list.item(i)
-            if item.checkState() == Qt.CheckState.Checked:
-                p = item.data(Qt.ItemDataRole.UserRole)
-                existing = self._get_existing_tags(p)
-                proc = self.processed_tags.get(p, {})
-                # Only approved and translated tags are written; pending (unapproved) tags are strictly excluded
-                ai_tags = proc.get("final_tags", [])
-                skipped = self.skipped_tags.get(p, set())
+        adv_enabled = getattr(self, "advanced_tags_enabled", True)
+        for p in paths:
+            existing = self._get_existing_tags(p)
+            proc = self.processed_tags.get(p, {})
+            # Only approved and translated tags are written; pending (unapproved) tags are strictly excluded
+            ai_tags = proc.get("final_tags", [])
+            skipped = self.skipped_tags.get(p, set())
 
-                # Active existing tags (not greyed out / skipped)
-                active_existing = [t for t in existing if normalize_tag(t) not in skipped]
+            # Active existing tags (not greyed out / skipped)
+            active_existing = [t for t in existing if normalize_tag(t) not in skipped]
 
-                # Active AI detected tags (only approved/translated, not skipped; exclude advanced if disabled)
-                adv_enabled = getattr(self, "advanced_tags_enabled", True)
-                active_ai = [
-                    t for t in ai_tags
-                    if normalize_tag(t) not in skipped
-                    and (adv_enabled or not self.tag_library.is_advanced(t))
-                ]
+            # Active AI detected tags (only approved/translated, not skipped; exclude advanced if disabled)
+            active_ai = [
+                t for t in ai_tags
+                if normalize_tag(t) not in skipped
+                and (adv_enabled or not self.tag_library.is_advanced(t))
+            ]
 
-                # Target tags to write: merged, deduplicated, sorted alphabetically
-                desired = self.metadata_handler._deduplicate_and_sort(active_existing + active_ai)
+            # Manually added tags (library or custom non-library tags)
+            active_manual = [
+                t for t in self.manual_tags.get(p, [])
+                if normalize_tag(t) not in skipped
+            ]
 
-                # Check if desired tags differ from what is currently on disk
-                norm_existing = [self.metadata_handler._normalize(t) for t in existing]
-                norm_desired = [self.metadata_handler._normalize(t) for t in desired]
+            # Target tags to write: merged, deduplicated, sorted alphabetically
+            desired = self.metadata_handler._deduplicate_and_sort(active_existing + active_ai + active_manual)
 
-                if norm_existing != norm_desired:
-                    tag_map[p] = desired
+            # Check if desired tags differ from what is currently on disk
+            norm_existing = [self.metadata_handler._normalize(t) for t in existing]
+            norm_desired = [self.metadata_handler._normalize(t) for t in desired]
+
+            if norm_existing != norm_desired:
+                tag_map[p] = desired
 
         if not tag_map:
             QMessageBox.information(
                 self,
                 "Tags Up to Date",
-                "No metadata changes to write for the selected images.\nAll active tags already match the files."
+                "No metadata changes to write for the selected image(s).\nAll active tags already match the files."
             )
             return
 
@@ -5043,9 +8017,10 @@ class AutoPhotoTaggerApp(QMainWindow):
 
         self.is_processing = True
         self.write_btn.setEnabled(False)
+        self.quick_write_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
-        self.status_label.setText(f"Writing metadata to {len(tag_map)} files...")
+        self.status_label.setText(f"Writing metadata to {len(tag_map)} file{plural}...")
 
         self.write_worker = BatchWriteWorker(self.metadata_handler, tag_map)
         self.write_worker.progress.connect(lambda cur, tot, p, msg: self.status_label.setText(msg))
@@ -5055,7 +8030,6 @@ class AutoPhotoTaggerApp(QMainWindow):
 
     def _on_write_finished(self, results):
         self.is_processing = False
-        self.write_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
         success_count = sum(1 for v in results.values() if v)
         self.status_label.setText(f"Metadata write complete! Updated {success_count}/{len(results)} files.")
@@ -5064,12 +8038,17 @@ class AutoPhotoTaggerApp(QMainWindow):
         if self.metadata_handler and hasattr(self.metadata_handler, "last_merged_tags"):
             for path, written_tags in self.metadata_handler.last_merged_tags.items():
                 self.existing_tags[path] = written_tags
+                self.manual_tags.pop(path, None)
                 if path in self.skipped_tags:
                     self.skipped_tags[path].clear()
+                self._refresh_list_item_for_path(path)
 
             self._update_existing_tags_display()
+            if self.selected_path:
+                self._refresh_tag_display(self.selected_path)
 
-        QMessageBox.information(self, "Write Complete", f"Successfully written tags to {success_count} images!")
+        self._check_write_button_state()
+        QMessageBox.information(self, "Write Complete", f"Successfully written tags to {success_count} image(s)!")
 
 
 # ── Application Entry Point ──────────────────────────────────────────────────

@@ -67,6 +67,73 @@ class MetadataHandler:
         except Exception as e:
             raise RuntimeError(f"ExifTool error: {e}")
 
+    def reset_orientation(self, image_path: str):
+        """Reset EXIF Orientation tag to Normal (1) after baking pixel rotation."""
+        self._run_exiftool_raw(["-overwrite_original", "-Orientation#=1", "-n", image_path])
+
+    def read_face_regions(self, image_path: str) -> list:
+        """
+        Read MWG face regions (XMP-mwg-rs:RegionList) from an image.
+        Returns list of {"name": str, "x": float, "y": float, "w": float, "h": float}
+        in normalized [0..1] center-x, center-y, width, height coordinates.
+        """
+        out = self._run_exiftool_raw(["-j", "-struct", "-XMP-mwg-rs:RegionList", image_path])
+        if not out or not out.strip():
+            return []
+        try:
+            data = json.loads(out)
+            if not data or not isinstance(data, list):
+                return []
+            raw_list = data[0].get("RegionList", [])
+            if isinstance(raw_list, dict):
+                raw_list = [raw_list]
+            regions = []
+            for r in raw_list:
+                if not isinstance(r, dict):
+                    continue
+                name = str(r.get("Name", "")).strip()
+                area = r.get("Area", {})
+                if not name or not isinstance(area, dict):
+                    continue
+                try:
+                    regions.append({
+                        "name": name,
+                        "x": float(area.get("X", 0.5)),
+                        "y": float(area.get("Y", 0.5)),
+                        "w": float(area.get("W", 0.2)),
+                        "h": float(area.get("H", 0.2)),
+                    })
+                except (TypeError, ValueError):
+                    continue
+            return regions
+        except Exception:
+            return []
+
+    def write_face_regions(self, image_path: str, regions: list, img_w: int, img_h: int) -> bool:
+        """Write MWG face regions (XMP-mwg-rs:RegionInfo) to an image via ExifTool."""
+        if not regions:
+            self._run_exiftool_raw(["-overwrite_original", "-XMP-mwg-rs:RegionInfo=", image_path])
+            return True
+        entries = []
+        for r in regions:
+            safe_name = str(r["name"]).replace("\\", "\\\\").replace('"', '\\"').replace(",", "\\,").replace("}", "\\}")
+            entries.append(
+                f"{{Area={{H={r['h']:.6f},Unit=normalized,W={r['w']:.6f},X={r['x']:.6f},Y={r['y']:.6f}}},"
+                f"Name={safe_name},Type=Face}}"
+            )
+        region_list_val = "[" + ",".join(entries) + "]"
+        args = [
+            "-overwrite_original",
+            "-struct",
+            f"-XMP-mwg-rs:RegionAppliedToDimensionsW={int(img_w)}",
+            f"-XMP-mwg-rs:RegionAppliedToDimensionsH={int(img_h)}",
+            "-XMP-mwg-rs:RegionAppliedToDimensionsUnit=pixel",
+            f"-XMP-mwg-rs:RegionList={region_list_val}",
+            image_path,
+        ]
+        self._run_exiftool_raw(args)
+        return True
+
     def read_tags(self, image_path: str) -> list:
         """
         Read existing keyword tags from a single image file.

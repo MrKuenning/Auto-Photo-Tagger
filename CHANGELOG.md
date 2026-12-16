@@ -6,6 +6,61 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.4.4] - 2026-12-14
+
+### Added
+- **CLIP Prompt Tester Thumbnails (`app/main.py`)**:
+  - Added EXIF-oriented thumbnails to both the **Test Images** list (`40×40`) and the **Results** cards (`64×64`) in `ClipPromptTesterDialog`.
+- **CLIP Tag Replacement (`replace_tags`) (`app/clip_engine.py`, `app/main.py`)**:
+  - Added a **`Replace tag:`** field in `AttributeGroupDialog` so a winning CLIP attribute can remove and replace misclassified tags (e.g. `man` → `woman`) across `all_tags`, `general`, and downstream chained rules.
+- **Skipped CLIP Rule Diagnostics (`app/clip_engine.py`, `app/main.py`)**:
+  - Added a **`ⓘ N skipped`** pill in the **`🎯 CLIP:`** bar (`ClipAttributeEngine.explain_skipped_groups()`) with a hover tooltip explaining why each enabled rule did not run (missing trigger, NOR match, already has output tag, Advanced OFF, or not rescanned).
+- **Edit Tag Rules (`app/tag_library.py`, `app/main.py`)**:
+  - Added `TagLibrary.update_rule()`, **`✏️ Edit Selected Rule`** button, and double-click-to-edit support in the `🔗 Tag Rules` tab.
+- **Image Rotate & Flip with Timestamp Preservation (`app/main.py`, `app/metadata_handler.py`)**:
+  - Added **`↺`**, **`↻`**, and **`⇄`** buttons in the Image Preview header to rotate 90° left/right or flip horizontally, save to disk with EXIF Orientation reset (`MetadataHandler.reset_orientation()`), and preserve original file accessed/modified timestamps (`os.utime`).
+
+### Changed
+- **Large-Batch Tag Approval Performance (`app/tag_library.py`, `app/main.py`)**:
+  - Added cached O(1) `_approved_index` and `_alias_index` lookups in `TagLibrary` and batched `QListWidget` repaints (`setUpdatesEnabled(False)`) in `_on_library_modified()` for near-instant tag approvals on thousands of images.
+- **Full Alias Translation Tracking (`app/tag_library.py`, `app/main.py`)**:
+  - Updated `TagLibrary.process_tags()` and `trans_map` so every alias translation is recorded and shown even when the target tag was also directly detected.
+- **CLIP `Pokies` Prompt Tuning (`config/custom_attributes.json`)**:
+  - Refined `Pokies` prompts and mirror-selfie–friendly `gate_check` for better separation.
+
+---
+
+## [1.4.2] - 2026-12-07
+
+### Added
+- **CLIP Custom Attributes Engine (`app/clip_engine.py`, `config/custom_attributes.json`)**:
+  - Added `ClipAttributeEngine` (`Xenova/clip-vit-base-patch32` quantized INT8 ONNX on `CPUExecutionProvider`) to run zero-shot attribute checks alongside the primary tagger.
+  - Added a **`Run CLIP`** checkbox in the bottom bar and a **`🎯 Custom Attributes (CLIP)`** tab in Tag Libraries to add, edit, toggle on/off individually, mark as Advanced (`◆`), or delete attribute groups and adjust the CLIP threshold.
+  - Added boolean trigger rules for attribute groups: **OR** within each condition row, **AND** across multiple condition rows (`➕ Add AND Condition`), **NOR** (`exclude_tags`) to skip when excluded tags are present, automatic **skip-if-exists** when any target option tag is already detected, **no-tag comparison queries** (blank tag name scores as `(no tag)` without emitting a tag), **Pre-Check Gate** (`gate_check`) compound rules, and **chained triggers** between groups.
+  - Added compact color-coded **`🎯 CLIP:`** badges (green = passed, orange = failed/below threshold) with full score breakdown hover tooltips.
+  - Added an interactive **`ClipPromptTesterDialog`** (`🧪 Test CLIP Prompts` / `🧪 Test Prompts`) with drag-and-drop image support, cached image embeddings, gate preview, and one-click apply back to rules.
+- **Linked Tag Rules, Tooltips & Library Autocomplete (`app/main.py`, `app/tag_library.py`)**:
+  - Added **`🔗 Tag Rules`** (`TagRuleDialog`) for `IF ... → ALSO ADD ...` rules with **`◆ Mark as Advanced Rule`** support, **`Keep original tag`** in `AliasPickerPopup`, and **`⚡ Add Tag Rule (When This Tag...)`** in the library right-click menu.
+  - Added `TagInputLineEdit` manual tag entry and `MultiTagLineEdit` comma-separated library autocomplete across trigger, NOR, and option tag fields in `AttributeGroupDialog`.
+  - Added rich hover tooltips on detected tag chips showing category, aliases, Tag Rules, and CLIP attribute links, plus **`🔍 View Tag in Library`** in the tag right-click menu.
+- **Workspace & File List Enhancements (`app/main.py`)**:
+  - Added existing-tag mismatch detection with **`Clear Non-Matching`** / **`Clear Unmatched`**, color-coded `ImageListDelegate` pills and list filters, `Flags:` visibility toggles, and width-adaptive 1-line/2-line bottom-bar controls.
+
+### Changed
+- **Custom Attributes & Dialogs**:
+  - Formatted `🎯 Custom Attributes (CLIP)` list rows to show the rule group name first (`Group Name  [✓ ON]  [When: ...]: ...`) and updated `AttributeGroupDialog` examples.
+  - Widened `TagRuleDialog` (`700×470`) and `AttributeGroupDialog` (`840×540`) for easier prompt/rule editing.
+  - Tuned default `Tight Shirt` and `Tight Pants` prompts in `config/custom_attributes.json` across fitted shirts, zip-up hoodies, turtlenecks, sweaters, and jeans.
+- **Top Toolbar & Search**:
+  - Centered and styled the **`📚 Tag Libraries`** view-switcher button for higher visibility.
+  - Normalized spaces/underscores in Approved and Blocked tag library searches.
+
+### Fixed
+- **Frozen-Mode Config Persistence**:
+  - Fixed `config/` path resolution in `app/main.py` and `app/tag_library.py` so compiled executables persist settings, tag libraries, and custom attributes next to the executable.
+
+---
+
 ## [1.4.0] - 2026-11-16
 
 ### Changed

@@ -14,6 +14,7 @@ an alias, it is automatically translated to the parent tag.
 
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from collections import OrderedDict
@@ -22,15 +23,28 @@ from collections import OrderedDict
 def _resolve_library_dir() -> Path:
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
-        if (exe_dir / "config").exists():
-            return exe_dir / "config"
-        if (exe_dir / "tag_libraries").exists():
-            return exe_dir / "tag_libraries"
-        if hasattr(sys, "_MEIPASS") and (Path(sys._MEIPASS) / "config").exists():
-            return Path(sys._MEIPASS) / "config"
-        if (exe_dir / "_internal" / "config").exists():
-            return exe_dir / "_internal" / "config"
-        return exe_dir / "config"
+        config_dir = exe_dir / "config"
+        config_dir.mkdir(parents=True, exist_ok=True)
+
+        seed_dirs = []
+        if hasattr(sys, "_MEIPASS"):
+            seed_dirs.append(Path(sys._MEIPASS) / "config")
+        seed_dirs.append(exe_dir / "_internal" / "config")
+        seed_dirs.append(exe_dir / "tag_libraries")
+
+        for fname in ("approved_tags.json", "blocked_tags.json", "advanced_tags.json", "tag_rules.json", "custom_attributes.json"):
+            target = config_dir / fname
+            if not target.exists():
+                for sdir in seed_dirs:
+                    src = sdir / fname
+                    if src.exists():
+                        try:
+                            shutil.copy2(src, target)
+                        except OSError:
+                            pass
+                        break
+
+        return config_dir
     return Path(__file__).resolve().parent.parent / "config"
 
 
@@ -40,6 +54,7 @@ LIBRARY_DIR = _resolve_library_dir()
 APPROVED_FILE = LIBRARY_DIR / "approved_tags.json"
 BLOCKED_FILE = LIBRARY_DIR / "blocked_tags.json"
 ADVANCED_FILE = LIBRARY_DIR / "advanced_tags.json"
+RULES_FILE = LIBRARY_DIR / "tag_rules.json"
 TRANSLATIONS_FILE = LIBRARY_DIR / "translations.json"  # Legacy, for migration
 
 # Tag status constants
@@ -63,6 +78,7 @@ class TagLibrary:
         self.approved = {}      # {category: {tag: [aliases], ...}}
         self.blocked = set()    # {tag, tag, ...}
         self.advanced = set()   # {normalized_tag, ...}
+        self.rules = []         # [{"when": [tag, ...], "add": [tag, ...]}, ...]
         self._load()
 
     # ── File I/O ──────────────────────────────────────────────────────────
@@ -94,6 +110,14 @@ class TagLibrary:
             except (json.JSONDecodeError, IOError):
                 self.advanced = set()
 
+        if RULES_FILE.exists():
+            try:
+                with open(RULES_FILE, "r", encoding="utf-8") as f:
+                    raw_rules = json.load(f)
+                self.rules = self._parse_rules(raw_rules)
+            except (json.JSONDecodeError, IOError):
+                self.rules = []
+
         # Migrate legacy translations.json into approved aliases
         if TRANSLATIONS_FILE.exists():
             self._migrate_translations()
@@ -110,6 +134,10 @@ class TagLibrary:
         if not ADVANCED_FILE.exists():
             self.advanced = self._default_advanced()
             self._save_advanced()
+
+        if not RULES_FILE.exists():
+            self.rules = []
+            self._save_rules()
 
         # Auto-migrate "Category +" categories into base category + advanced_tags.json
         self._migrate_plus_categories()
@@ -238,6 +266,8 @@ class TagLibrary:
 
     def _save_approved(self):
         """Save approved tags to disk."""
+        self._approved_index = None
+        self._alias_index = None
         LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
         sorted_lib = OrderedDict()
         for cat in sorted(self.approved.keys()):
@@ -297,14 +327,28 @@ class TagLibrary:
 
     # ── Alias Lookup Index ────────────────────────────────────────────────
 
+    def _get_approved_index(self) -> dict:
+        """Cached lookup: {normalized_tag: category}."""
+        idx = getattr(self, "_approved_index", None)
+        if idx is None:
+            idx = {}
+            for cat, tags in self.approved.items():
+                for tag in tags:
+                    idx[self.normalize(tag)] = cat
+            self._approved_index = idx
+        return idx
+
     def _build_alias_index(self) -> dict:
-        """Build a reverse lookup: {alias_norm: (parent_tag, category)}."""
-        index = {}
-        for cat, tags in self.approved.items():
-            for tag, aliases in tags.items():
-                for alias in aliases:
-                    index[self.normalize(alias)] = (tag, cat)
-        return index
+        """Cached reverse lookup: {alias_norm: (parent_tag, category)}."""
+        idx = getattr(self, "_alias_index", None)
+        if idx is None:
+            idx = {}
+            for cat, tags in self.approved.items():
+                for tag, aliases in tags.items():
+                    for alias in aliases:
+                        idx[self.normalize(alias)] = (tag, cat)
+            self._alias_index = idx
+        return idx
 
     # ── Tag Lookup ────────────────────────────────────────────────────────
 
@@ -342,7 +386,7 @@ class TagLibrary:
         # 4. Not found anywhere → pending
         return TAG_PENDING, raw_tag, None
 
-    def process_tags(self, raw_tags: list) -> dict:
+    def process_tags(self, raw_tags: list, include_advanced: bool = True) -> dict:
         """
         Process a list of raw AI tags through all libraries.
 
@@ -363,7 +407,9 @@ class TagLibrary:
         advanced = []
         seen = set()
 
+        approved_index = self._get_approved_index()
         alias_index = self._build_alias_index()
+        seen_translations = set()
 
         for raw_tag in raw_tags:
             normalized = self.normalize(raw_tag)
@@ -372,28 +418,26 @@ class TagLibrary:
                 blocked.append(raw_tag)
                 continue
 
-            # Direct approved tag
-            found_direct = False
-            for cat, tags in self.approved.items():
-                if normalized in [self.normalize(t) for t in tags]:
-                    if normalized not in seen:
-                        approved.append((raw_tag, cat))
-                        final_tags.append(raw_tag)
-                        if normalized in self.advanced:
-                            advanced.append(raw_tag)
-                        seen.add(normalized)
-                    found_direct = True
-                    break
-
-            if found_direct:
+            # Direct approved tag (O(1) lookup)
+            cat = approved_index.get(normalized)
+            if cat is not None:
+                if normalized not in seen:
+                    approved.append((raw_tag, cat))
+                    final_tags.append(raw_tag)
+                    if normalized in self.advanced:
+                        advanced.append(raw_tag)
+                    seen.add(normalized)
                 continue
 
             # Alias match (translation)
             if normalized in alias_index:
                 parent_tag, cat = alias_index[normalized]
                 parent_norm = self.normalize(parent_tag)
-                if parent_norm not in seen:
+                trans_key = (normalized, parent_norm)
+                if trans_key not in seen_translations:
+                    seen_translations.add(trans_key)
                     translated.append((raw_tag, parent_tag))
+                if parent_norm not in seen:
                     approved.append((parent_tag, cat))
                     final_tags.append(parent_tag)
                     if parent_norm in self.advanced:
@@ -408,6 +452,36 @@ class TagLibrary:
                     advanced.append(raw_tag)
                 seen.add(normalized)
 
+        # Evaluate Tag Rules (implications & multi-tag combinations)
+        rule_added = {}  # {normalized_added_tag: [when_tag, ...]}
+        if self.rules:
+            active_approved = {self.normalize(t) for t, _ in approved}
+            for _ in range(3):  # Allow short rule chains without infinite loops
+                changed = False
+                for rule in self.rules:
+                    if not include_advanced and rule.get("advanced", False):
+                        continue
+                    when_list = rule.get("when", [])
+                    add_list = rule.get("add", [])
+                    if not when_list or not add_list:
+                        continue
+                    if all(w in active_approved for w in when_list):
+                        for target in add_list:
+                            t_norm = self.normalize(target)
+                            if t_norm in self.blocked or t_norm in active_approved:
+                                continue
+                            cat = self.get_tag_category(t_norm) or "General"
+                            approved.append((t_norm, cat))
+                            final_tags.append(t_norm)
+                            if t_norm in self.advanced and t_norm not in {self.normalize(x) for x in advanced}:
+                                advanced.append(t_norm)
+                            active_approved.add(t_norm)
+                            seen.add(t_norm)
+                            rule_added[t_norm] = list(when_list)
+                            changed = True
+                if not changed:
+                    break
+
         return {
             "approved": approved,
             "blocked": blocked,
@@ -415,7 +489,96 @@ class TagLibrary:
             "pending": pending,
             "final_tags": final_tags,
             "advanced": advanced,
+            "rule_added": rule_added,
         }
+
+    # ── Tag Rules (Implications & Multi-Tag Combos) ───────────────────────
+
+    def _parse_rules(self, raw_rules) -> list:
+        parsed = []
+        if not isinstance(raw_rules, list):
+            return parsed
+        for entry in raw_rules:
+            if not isinstance(entry, dict):
+                continue
+            when_raw = entry.get("when", [])
+            add_raw = entry.get("add", [])
+            if isinstance(add_raw, str):
+                add_raw = [add_raw]
+            when_clean = list(dict.fromkeys(self.normalize(t) for t in when_raw if isinstance(t, str) and t.strip()))
+            add_clean = list(dict.fromkeys(self.normalize(t) for t in add_raw if isinstance(t, str) and t.strip()))
+            if when_clean and add_clean:
+                entry_dict = {"when": when_clean, "add": add_clean}
+                if entry.get("advanced"):
+                    entry_dict["advanced"] = True
+                parsed.append(entry_dict)
+        return parsed
+
+    def _save_rules(self):
+        with open(RULES_FILE, "w", encoding="utf-8") as f:
+            json.dump(self.rules, f, indent=2)
+
+    def get_rules(self) -> list:
+        return list(self.rules)
+
+    def add_rule(self, when_tags: list, add_tags: list, advanced: bool = False):
+        when_clean = list(dict.fromkeys(self.normalize(t) for t in when_tags if isinstance(t, str) and t.strip()))
+        add_clean = list(dict.fromkeys(
+            self.normalize(t) for t in add_tags
+            if isinstance(t, str) and t.strip() and self.normalize(t) not in when_clean
+        ))
+        if not when_clean or not add_clean:
+            return
+        # Merge into existing rule with identical 'when' if present
+        when_set = set(when_clean)
+        for existing in self.rules:
+            if set(existing.get("when", [])) == when_set:
+                merged = list(dict.fromkeys(existing["add"] + add_clean))
+                existing["add"] = merged
+                if advanced:
+                    existing["advanced"] = True
+                self._save_rules()
+                return
+        new_rule = {"when": when_clean, "add": add_clean}
+        if advanced:
+            new_rule["advanced"] = True
+        self.rules.append(new_rule)
+        self._save_rules()
+
+    def toggle_rule_advanced(self, index: int) -> bool:
+        if 0 <= index < len(self.rules):
+            new_state = not bool(self.rules[index].get("advanced", False))
+            if new_state:
+                self.rules[index]["advanced"] = True
+            else:
+                self.rules[index].pop("advanced", None)
+            self._save_rules()
+            return new_state
+        return False
+
+    def update_rule(self, index: int, when_tags: list, add_tags: list, advanced: bool = False):
+        if not (0 <= index < len(self.rules)):
+            return
+        when_clean = list(dict.fromkeys(self.normalize(t) for t in when_tags if isinstance(t, str) and t.strip()))
+        add_clean = list(dict.fromkeys(
+            self.normalize(t) for t in add_tags
+            if isinstance(t, str) and t.strip() and self.normalize(t) not in when_clean
+        ))
+        if not when_clean or not add_clean:
+            return
+        updated = {"when": when_clean, "add": add_clean}
+        if advanced:
+            updated["advanced"] = True
+        self.rules[index] = updated
+        self._save_rules()
+
+    def remove_rule(self, index: int):
+        if 0 <= index < len(self.rules):
+            self.rules.pop(index)
+            self._save_rules()
+
+    def get_tag_category(self, tag: str) -> str | None:
+        return self._get_approved_index().get(self.normalize(tag))
 
     # ── Library Modification ──────────────────────────────────────────────
 

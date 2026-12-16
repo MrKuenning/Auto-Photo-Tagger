@@ -379,7 +379,7 @@ class TaggerEngine:
 
     # ── Image Preprocessing ───────────────────────────────────────────────
 
-    def _preprocess_single(self, image_path: str) -> np.ndarray:
+    def _preprocess_single(self, image_path: str, rotation: int = 0) -> np.ndarray:
         """Preprocess a single image into (image_size, image_size, 3) BGR float32."""
         size = self.image_size
         with Image.open(image_path) as raw_img:
@@ -387,6 +387,8 @@ class TaggerEngine:
             img = ImageOps.exif_transpose(raw_img)
             if img is None:
                 img = raw_img
+            if rotation % 360 != 0:
+                img = img.rotate(-(rotation % 360), expand=True)
             img = img.convert("RGBA")
 
             # Create white background for transparent images
@@ -452,7 +454,7 @@ class TaggerEngine:
         probabilities = output[0][0]
         return self._parse_probabilities(probabilities)
 
-    def tag_images_batch(self, image_paths: list, batch_size: int = None, progress_callback=None) -> dict:
+    def tag_images_batch(self, image_paths: list, batch_size: int = None, progress_callback=None, rotations: dict = None) -> dict:
         """
         Run high-speed batch inference on a list of images using multi-threaded
         preprocessing and batched GPU tensor execution.
@@ -480,7 +482,8 @@ class TaggerEngine:
             
             def load_and_prep(p):
                 try:
-                    return p, self._preprocess_single(p), None
+                    rot = (rotations or {}).get(p, 0)
+                    return p, self._preprocess_single(p, rotation=rot), None
                 except Exception as ex:
                     return p, None, ex
 

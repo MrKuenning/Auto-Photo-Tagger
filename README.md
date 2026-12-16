@@ -8,7 +8,7 @@ An AI-powered desktop application for intelligent image analysis, booru-style ta
 
 Built with **PyQt6** and **ONNX Runtime**, Auto Photo Tagger leverages modern vision models (WD SwinV2, ConvNeXt, ViT) with dynamic hardware acceleration (DirectML on Windows GPUs, CUDA on NVIDIA GPUs, or CPU fallback).
 
-![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)
+![Version](https://img.shields.io/badge/version-1.4.4-blue.svg)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![PyQt6](https://img.shields.io/badge/UI-PyQt6-green)
 ![ONNX Runtime](https://img.shields.io/badge/Inference-ONNX%20Runtime-orange)
