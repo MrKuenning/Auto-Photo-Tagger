@@ -16,6 +16,7 @@ Built with **PyQt6** and **ONNX Runtime**, Auto Photo Tagger leverages modern vi
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
 
 ---
+<img width="2259" height="935" alt="2026-12-15 17_10_13-Auto Photo Tagger v1 4 4 — DirectML GPU" src="https://github.com/user-attachments/assets/80cd06b2-abbc-46ba-b7d1-6da51ffb4a5f" />
 
 ## ✨ Features
 
